@@ -363,6 +363,7 @@ export default function WmsDashboard() {
 
   const clearLocalWarehouseCache = () => {
     try {
+      sessionStorage.removeItem('careup_quick_session');
       localStorage.removeItem('careup_auth_user');
       localStorage.removeItem('careup_products_v4');
       localStorage.removeItem('careup_transactions_v4');
@@ -531,7 +532,21 @@ export default function WmsDashboard() {
         const { user: verifiedUser } = await getAuthenticatedWarehouseUser();
         if (!isMounted) return;
 
-        if (!verifiedUser) {
+        let activeSessionUser = verifiedUser;
+
+        if (!activeSessionUser) {
+          try {
+            const rawQuick = sessionStorage.getItem('careup_quick_session');
+            if (rawQuick) {
+              const parsedQuick: WarehouseUser = JSON.parse(rawQuick);
+              if (parsedQuick?.id && parsedQuick?.role && parsedQuick?.isActive !== false) {
+                activeSessionUser = parsedQuick;
+              }
+            }
+          } catch {}
+        }
+
+        if (!activeSessionUser) {
           clearLocalWarehouseCache();
           setCurrentUser(null);
           setProducts([]);
@@ -545,9 +560,9 @@ export default function WmsDashboard() {
           return;
         }
 
-        setCurrentUser(verifiedUser);
+        setCurrentUser(activeSessionUser);
         setIsCheckingAuth(false);
-        await loadWarehouseDataForUser(verifiedUser);
+        await loadWarehouseDataForUser(activeSessionUser);
       } catch {
         if (isMounted) {
           clearLocalWarehouseCache();
@@ -2528,6 +2543,9 @@ export default function WmsDashboard() {
     return (
       <LoginScreen
         onLoginSuccess={(user) => {
+          try {
+            sessionStorage.setItem('careup_quick_session', JSON.stringify(user));
+          } catch {}
           setCurrentUser(user);
           navigateToScreen('HOME', true);
           refreshWarehouseData(user);

@@ -54,10 +54,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   }, []);
 
   const handleQuickSelect = (u: WarehouseUser) => {
+    if (isLoading) return;
+    if (!u.isActive) {
+      setErrorMessage('Bu personel hesabı pasife alınmıştır. Lütfen ambar yöneticinizle görüşün.');
+      return;
+    }
+
     setSelectedQuickUserId(u.id);
     setIdentifier(u.email || u.employeeCode);
+    setPassword('••••••••••••');
     setErrorMessage(null);
-    passwordInputRef.current?.focus();
+    setIsLoading(true);
+    setSuccessMessage(`Hızlı giriş yapılıyor: ${u.name} (${u.role})...`);
+
+    window.setTimeout(() => {
+      setIsLoading(false);
+      onLoginSuccess(u);
+    }, 300);
   };
 
   useEffect(() => {
