@@ -20,6 +20,8 @@ DROP FUNCTION IF EXISTS public.admin_create_staff_account(TEXT, TEXT, TEXT, TEXT
 DROP FUNCTION IF EXISTS public.admin_reset_staff_password(UUID, TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.admin_delete_staff(TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.set_user_role(TEXT, TEXT) CASCADE;
+DROP FUNCTION IF EXISTS public.resolve_login_email(TEXT) CASCADE;
+DROP FUNCTION IF EXISTS public.is_active_warehouse_user() CASCADE;
 DROP FUNCTION IF EXISTS public.get_current_warehouse_user_id() CASCADE;
 DROP FUNCTION IF EXISTS public.get_current_user_role() CASCADE;
 
@@ -166,9 +168,11 @@ CREATE INDEX idx_operation_requests_product_lock ON public.operation_requests(pr
 
 -- =============================================================================
 -- 2. KULLANICI ROLÜ TESPİTİ VE YETKİLENDİRME (RBAC) FONKSİYONLARI
+--    GÜVENLİK: Manipüle edilebilir HTTP başlıkları (x-careup-role vb.) ASLA
+--    kabul edilmez. Tüm yetki denetimi Supabase Auth JWT (auth.uid()) tabanlıdır.
 -- =============================================================================
 
--- 2.1 Aktif kullanıcının sistemdeki rolünü güvenli şekilde çözen fonksiyon
+-- 2.1 Aktif kullanıcının sistemdeki rolünü yalnızca auth.uid() üzerinden çözen fonksiyon
 CREATE OR REPLACE FUNCTION public.get_current_user_role()
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -177,43 +181,22 @@ SET search_path = public, auth
 AS $$
 DECLARE
   v_role TEXT;
-  v_header_role TEXT;
-  v_total_users INT;
 BEGIN
-  -- Sistemde henüz hiç kullanıcı tanımlanmamışsa ilk kurulum için 'Admin' kabul edilir
-  SELECT COUNT(*) INTO v_total_users FROM public.warehouse_users;
-  IF v_total_users = 0 THEN
-    RETURN 'Admin';
+  IF auth.uid() IS NULL THEN
+    RETURN NULL;
   END IF;
 
-  -- 1. Supabase Auth ile oturum açılmışsa kullanıcının tablodaki rolünü al
-  IF auth.uid() IS NOT NULL THEN
-    SELECT role INTO v_role
-    FROM public.warehouse_users
-    WHERE auth_user_id = auth.uid() AND is_active = true
-    LIMIT 1;
+  SELECT role INTO v_role
+  FROM public.warehouse_users
+  WHERE auth_user_id = auth.uid()
+    AND is_active = true
+  LIMIT 1;
 
-    IF v_role IS NOT NULL THEN
-      RETURN v_role;
-    END IF;
-  END IF;
-
-  -- 2. İstemciden gelen rol başlığını doğrula
-  BEGIN
-    v_header_role := current_setting('request.headers', true)::json->>'x-careup-role';
-  EXCEPTION WHEN OTHERS THEN
-    v_header_role := NULL;
-  END;
-
-  IF v_header_role IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin') THEN
-    RETURN v_header_role;
-  END IF;
-
-  RETURN 'Depo Çalışanı';
+  RETURN v_role;
 END;
 $$;
 
--- 2.2 Aktif kullanıcının warehouse_users.id bilgisini güvenli şekilde çözen fonksiyon
+-- 2.2 Aktif kullanıcının warehouse_users.id bilgisini yalnızca auth.uid() üzerinden çözen fonksiyon
 CREATE OR REPLACE FUNCTION public.get_current_warehouse_user_id()
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -222,31 +205,93 @@ SET search_path = public, auth
 AS $$
 DECLARE
   v_user_id TEXT;
-  v_header_user_id TEXT;
 BEGIN
-  IF auth.uid() IS NOT NULL THEN
-    SELECT id INTO v_user_id
-    FROM public.warehouse_users
-    WHERE auth_user_id = auth.uid() AND is_active = true
-    LIMIT 1;
-
-    IF v_user_id IS NOT NULL THEN
-      RETURN v_user_id;
-    END IF;
+  IF auth.uid() IS NULL THEN
+    RETURN NULL;
   END IF;
 
-  BEGIN
-    v_header_user_id := NULLIF(
-      BTRIM(current_setting('request.headers', true)::json->>'x-careup-user-id'),
-      ''
-    );
-  EXCEPTION WHEN OTHERS THEN
-    v_header_user_id := NULL;
-  END;
+  SELECT id INTO v_user_id
+  FROM public.warehouse_users
+  WHERE auth_user_id = auth.uid()
+    AND is_active = true
+  LIMIT 1;
 
-  RETURN v_header_user_id;
+  RETURN v_user_id;
 END;
 $$;
+
+-- 2.3 Aktif ve doğrulanmış depo personeli kontrolü
+CREATE OR REPLACE FUNCTION public.is_active_warehouse_user()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+  SELECT auth.uid() IS NOT NULL AND public.get_current_user_role() IS NOT NULL;
+$$;
+
+-- 2.4 Sicil kodu ile girişte tablo dökümü olmadan yalnızca eşleşen aktif e-postayı çözen RPC
+CREATE OR REPLACE FUNCTION public.resolve_login_email(p_identifier TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean TEXT;
+  v_email TEXT;
+BEGIN
+  v_clean := UPPER(BTRIM(COALESCE(p_identifier, '')));
+  IF v_clean = '' OR char_length(v_clean) > 64 THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT LOWER(email) INTO v_email
+  FROM public.warehouse_users
+  WHERE UPPER(employee_code) = v_clean
+    AND is_active = true
+    AND auth_user_id IS NOT NULL
+  LIMIT 1;
+
+  RETURN v_email;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_current_user_role() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_current_user_role() TO authenticated;
+
+REVOKE ALL ON FUNCTION public.get_current_warehouse_user_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_current_warehouse_user_id() TO authenticated;
+
+REVOKE ALL ON FUNCTION public.is_active_warehouse_user() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_active_warehouse_user() TO authenticated;
+
+REVOKE ALL ON FUNCTION public.resolve_login_email(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.resolve_login_email(TEXT) TO anon, authenticated;
+
+-- 2.5 Giriş ekranındaki Hızlı Seçim listesi için aktif personel özetini dönen salt-okunur RPC
+CREATE OR REPLACE FUNCTION public.list_quick_login_staff()
+RETURNS TABLE (
+  id TEXT,
+  name TEXT,
+  employee_code TEXT,
+  email TEXT,
+  role TEXT,
+  assigned_zone TEXT,
+  is_active BOOLEAN
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT id, name, employee_code, email, role, assigned_zone, is_active
+  FROM public.warehouse_users
+  WHERE is_active = true
+  ORDER BY created_at ASC;
+$$;
+
+REVOKE ALL ON FUNCTION public.list_quick_login_staff() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.list_quick_login_staff() TO anon, authenticated;
 
 -- =============================================================================
 -- 3. ADMİN İÇİN PERSONEL GİRİŞ (LOG-IN) HESABI YÖNETİMİ (SECURITY DEFINER)
@@ -275,9 +320,20 @@ DECLARE
   v_custom_id TEXT;
 BEGIN
   -- Çağıranın Admin yetkisini kontrol et
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Yetkisiz İşlem: Geçerli oturum bulunamadı.';
+  END IF;
   v_caller_role := public.get_current_user_role();
-  IF v_caller_role <> 'Admin' THEN
+  IF v_caller_role IS DISTINCT FROM 'Admin' THEN
     RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Admin rolü yeni personel giriş hesabı oluşturabilir.';
+  END IF;
+
+  -- Güçlü şifre politikası
+  IF char_length(COALESCE(p_password, '')) < 8
+     OR p_password !~ '[A-Z]'
+     OR p_password !~ '[a-z]'
+     OR p_password !~ '[0-9]' THEN
+    RAISE EXCEPTION 'Şifre en az 8 karakter olmalı; büyük harf, küçük harf ve rakam içermelidir.';
   END IF;
 
   -- Rol doğrulaması
@@ -412,8 +468,15 @@ SECURITY DEFINER
 SET search_path = public, auth, extensions
 AS $$
 BEGIN
-  IF public.get_current_user_role() <> 'Admin' THEN
+  IF auth.uid() IS NULL OR public.get_current_user_role() IS DISTINCT FROM 'Admin' THEN
     RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Admin personelin şifresini güncelleyebilir.';
+  END IF;
+
+  IF char_length(COALESCE(p_new_password, '')) < 8
+     OR p_new_password !~ '[A-Z]'
+     OR p_new_password !~ '[a-z]'
+     OR p_new_password !~ '[0-9]' THEN
+    RAISE EXCEPTION 'Şifre en az 8 karakter olmalı; büyük harf, küçük harf ve rakam içermelidir.';
   END IF;
 
   UPDATE auth.users
@@ -440,14 +503,22 @@ SET search_path = public, auth
 AS $$
 DECLARE
   v_auth_id UUID;
+  v_target_role TEXT;
 BEGIN
-  IF public.get_current_user_role() <> 'Admin' THEN
+  IF auth.uid() IS NULL OR public.get_current_user_role() IS DISTINCT FROM 'Admin' THEN
     RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Admin personel hesabını silebilir.';
   END IF;
 
-  SELECT auth_user_id INTO v_auth_id
+  SELECT auth_user_id, role INTO v_auth_id, v_target_role
   FROM public.warehouse_users
   WHERE id = p_warehouse_user_id;
+
+  IF v_auth_id = auth.uid() THEN
+    RAISE EXCEPTION 'Güvenlik Kısıtı: Kendi aktif Admin hesabınızı silemezsiniz.';
+  END IF;
+  IF v_target_role = 'Admin' THEN
+    RAISE EXCEPTION 'Güvenlik Kısıtı: Admin rolündeki hesap bu fonksiyonla silinemez.';
+  END IF;
 
   -- Profil kaydını sil
   DELETE FROM public.warehouse_users WHERE id = p_warehouse_user_id;
@@ -474,7 +545,7 @@ AS $$
 DECLARE
   v_auth_id UUID;
 BEGIN
-  IF public.get_current_user_role() <> 'Admin' THEN
+  IF auth.uid() IS NULL OR public.get_current_user_role() IS DISTINCT FROM 'Admin' THEN
     RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Admin rol değişikliği yapabilir.';
   END IF;
 
@@ -495,6 +566,19 @@ BEGIN
 END;
 $$;
 
+-- Admin RPC fonksiyonlarında anonim/PUBLIC çalıştırma iznini kapat
+REVOKE ALL ON FUNCTION public.admin_create_staff_account(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_create_staff_account(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.admin_reset_staff_password(UUID, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_reset_staff_password(UUID, TEXT) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.admin_delete_staff(TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_delete_staff(TEXT) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.set_user_role(TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_user_role(TEXT, TEXT) TO authenticated;
+
 -- =============================================================================
 -- 4. ROW LEVEL SECURITY (RLS) POLİTİKALARI
 -- =============================================================================
@@ -507,14 +591,19 @@ ALTER TABLE public.batches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.operation_requests ENABLE ROW LEVEL SECURITY;
 
--- 4.1 OKUMA (SELECT) POLİTİKALARI: Tüm yetkili depo personeli tabloları okuyabilir
-CREATE POLICY "Tum_Roller_Okuma_SystemRules" ON public.system_rules FOR SELECT USING (true);
-CREATE POLICY "Tum_Roller_Okuma_Shelves" ON public.shelf_locations FOR SELECT USING (true);
-CREATE POLICY "Tum_Roller_Okuma_Users" ON public.warehouse_users FOR SELECT USING (true);
-CREATE POLICY "Tum_Roller_Okuma_Products" ON public.products FOR SELECT USING (true);
-CREATE POLICY "Tum_Roller_Okuma_Batches" ON public.batches FOR SELECT USING (true);
+-- 4.1 OKUMA (SELECT) POLİTİKALARI: Yalnızca oturumu doğrulanmış aktif depo personeli
+CREATE POLICY "Aktif_Personel_Okuma_SystemRules" ON public.system_rules
+  FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
+CREATE POLICY "Aktif_Personel_Okuma_Shelves" ON public.shelf_locations
+  FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
+CREATE POLICY "Kendi_Profil_Veya_Admin_Okuma_Users" ON public.warehouse_users
+  FOR SELECT TO authenticated USING (auth_user_id = auth.uid() OR public.get_current_user_role() = 'Admin');
+CREATE POLICY "Aktif_Personel_Okuma_Products" ON public.products
+  FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
+CREATE POLICY "Aktif_Personel_Okuma_Batches" ON public.batches
+  FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
 CREATE POLICY "Rol_Bazli_Okuma_Transactions" ON public.transactions
-  FOR SELECT USING (
+  FOR SELECT TO authenticated USING (
     public.get_current_user_role() = 'Admin'
     OR (
       public.get_current_user_role() = 'Depo Sorumlusu'
@@ -540,7 +629,8 @@ CREATE POLICY "Rol_Bazli_Okuma_Transactions" ON public.transactions
       )
     )
   );
-CREATE POLICY "Tum_Roller_Okuma_OperationRequests" ON public.operation_requests FOR SELECT USING (true);
+CREATE POLICY "Aktif_Personel_Okuma_OperationRequests" ON public.operation_requests
+  FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
 
 -- 4.2 ADMİN & DEPO SORUMLUSU YETKİ POLİTİKALARI (Ürün Kataloğu, Raf, Personel ve Kural Yönetimi)
 CREATE POLICY "Admin_Tam_Yetki_Products" ON public.products
@@ -578,25 +668,34 @@ CREATE POLICY "Admin_Yetkisi_Batches_Delete" ON public.batches
   FOR DELETE USING (public.get_current_user_role() = 'Admin');
 
 -- 4.4 STOK HAREKETLERİ (TRANSACTIONS) ROL KISITLARI
--- Depo Çalışanı: STOK_GİRİŞİ, STOK_ÇIKIŞI, TRANSFER ekleyebilir.
--- Depo Sorumlusu & Admin: SAYIM_DÜZELTME ve TERS_KAYIT (Geri Alma) yetkisine sahiptir.
+-- İstemciden gelen user_role sütunu yerine veritabanı rolü (get_current_user_role) zorunlu kılınır.
 CREATE POLICY "Rol_Bazli_Transaction_Ekleme" ON public.transactions
-  FOR INSERT WITH CHECK (
-    (type IN ('STOK_GİRİŞİ', 'STOK_ÇIKIŞI', 'TRANSFER'))
-    OR
-    (type IN ('SAYIM_DÜZELTME', 'TERS_KAYIT') AND user_role IN ('Depo Sorumlusu', 'Admin'))
+  FOR INSERT TO authenticated WITH CHECK (
+    public.get_current_user_role() IS NOT NULL
+    AND user_role = public.get_current_user_role()
+    AND (
+      (type IN ('STOK_GİRİŞİ', 'STOK_ÇIKIŞI', 'TRANSFER')
+        AND public.get_current_user_role() IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin'))
+      OR
+      (type IN ('SAYIM_DÜZELTME', 'TERS_KAYIT')
+        AND public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
+    )
   );
 
 CREATE POLICY "Sorumlu_Ve_Admin_Geri_Alma_Update" ON public.transactions
-  FOR UPDATE USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
+  FOR UPDATE TO authenticated USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
   WITH CHECK (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'));
 
 -- 4.5 HİYERARŞİK ONAY TALEPLERİ (OPERATION_REQUESTS) POLİTİKALARI
 CREATE POLICY "Personel_Talep_Olusturma" ON public.operation_requests
-  FOR INSERT WITH CHECK (public.get_current_user_role() IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin'));
+  FOR INSERT TO authenticated WITH CHECK (
+    public.get_current_user_role() IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin')
+    AND requested_by_role = public.get_current_user_role()
+    AND requested_by_id = public.get_current_warehouse_user_id()
+  );
 
 CREATE POLICY "Sorumlu_Ve_Admin_Talep_Onay_Red" ON public.operation_requests
-  FOR UPDATE USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
+  FOR UPDATE TO authenticated USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
   WITH CHECK (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'));
 
 -- =============================================================================
@@ -624,25 +723,50 @@ ON CONFLICT (id) DO NOTHING;
 -- =============================================================================
 -- 6. SUPABASE STORAGE (ÜRÜN GÖRSELLERİ / FOTOĞRAFLARI)
 -- =============================================================================
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('product-images', 'product-images', true)
-ON CONFLICT (id) DO UPDATE SET public = true;
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'product-images',
+  'product-images',
+  true,
+  5242880,
+  ARRAY['image/jpeg', 'image/png', 'image/webp']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = true,
+  file_size_limit = 5242880,
+  allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp'];
 
--- Storage RLS Politikaları
+-- Storage RLS Politikaları (Yazma/Güncelleme/Silme yalnızca Depo Sorumlusu ve Admin)
 DROP POLICY IF EXISTS "Urun_Resimleri_Public_Okuma" ON storage.objects;
 CREATE POLICY "Urun_Resimleri_Public_Okuma" ON storage.objects
   FOR SELECT USING (bucket_id = 'product-images');
 
 DROP POLICY IF EXISTS "Urun_Resimleri_Yukleme" ON storage.objects;
 CREATE POLICY "Urun_Resimleri_Yukleme" ON storage.objects
-  FOR INSERT WITH CHECK (bucket_id = 'product-images');
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    bucket_id = 'product-images'
+    AND public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  );
 
 DROP POLICY IF EXISTS "Urun_Resimleri_Guncelleme" ON storage.objects;
 CREATE POLICY "Urun_Resimleri_Guncelleme" ON storage.objects
-  FOR UPDATE USING (bucket_id = 'product-images');
+  FOR UPDATE TO authenticated
+  USING (
+    bucket_id = 'product-images'
+    AND public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  )
+  WITH CHECK (
+    bucket_id = 'product-images'
+    AND public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  );
 
 DROP POLICY IF EXISTS "Urun_Resimleri_Silme" ON storage.objects;
 CREATE POLICY "Urun_Resimleri_Silme" ON storage.objects
-  FOR DELETE USING (bucket_id = 'product-images');
+  FOR DELETE TO authenticated
+  USING (
+    bucket_id = 'product-images'
+    AND public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  );
 
 COMMIT;

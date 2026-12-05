@@ -63,7 +63,7 @@ FROM public.operation_requests r
 WHERE t.note LIKE '%[Talep #' || r.id || '%'
   AND (t.requested_by_id IS NULL OR t.performed_by_id IS NULL);
 
--- 3. Aktif kullanıcının warehouse_users.id bilgisini çözen yardımcı fonksiyon
+-- 3. Aktif kullanıcının warehouse_users.id bilgisini yalnızca auth.uid() üzerinden çözen yardımcı fonksiyon
 CREATE OR REPLACE FUNCTION public.get_current_warehouse_user_id()
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -72,33 +72,22 @@ SET search_path = public, auth
 AS $$
 DECLARE
   v_user_id TEXT;
-  v_header_user_id TEXT;
 BEGIN
-  -- 1. Supabase Auth oturumu varsa bağlı warehouse_users.id değerini al
-  IF auth.uid() IS NOT NULL THEN
-    SELECT id INTO v_user_id
-    FROM public.warehouse_users
-    WHERE auth_user_id = auth.uid() AND is_active = true
-    LIMIT 1;
-
-    IF v_user_id IS NOT NULL THEN
-      RETURN v_user_id;
-    END IF;
+  IF auth.uid() IS NULL THEN
+    RETURN NULL;
   END IF;
 
-  -- 2. İstemciden gelen x-careup-user-id başlığını oku
-  BEGIN
-    v_header_user_id := NULLIF(
-      BTRIM(current_setting('request.headers', true)::json->>'x-careup-user-id'),
-      ''
-    );
-  EXCEPTION WHEN OTHERS THEN
-    v_header_user_id := NULL;
-  END;
+  SELECT id INTO v_user_id
+  FROM public.warehouse_users
+  WHERE auth_user_id = auth.uid() AND is_active = true
+  LIMIT 1;
 
-  RETURN v_header_user_id;
+  RETURN v_user_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.get_current_warehouse_user_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_current_warehouse_user_id() TO authenticated;
 
 -- 4. transactions tablosu için rol bazlı SELECT (RLS) politikasını güncelle
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
@@ -107,7 +96,7 @@ DROP POLICY IF EXISTS "Tum_Roller_Okuma_Transactions" ON public.transactions;
 DROP POLICY IF EXISTS "Rol_Bazli_Okuma_Transactions" ON public.transactions;
 
 CREATE POLICY "Rol_Bazli_Okuma_Transactions" ON public.transactions
-  FOR SELECT USING (
+  FOR SELECT TO authenticated USING (
     -- Admin: herkesin ve kendisinin hareket geçmişindeki kayıtları görebilir
     public.get_current_user_role() = 'Admin'
     OR

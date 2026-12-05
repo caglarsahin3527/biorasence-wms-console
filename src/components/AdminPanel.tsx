@@ -37,7 +37,11 @@ import {
   SHELF_CAPACITY_CARTONS,
   getShelfOccupancy,
 } from '../data/mockData';
-import { uploadProductImage } from '../lib/supabase';
+import {
+  uploadProductImage,
+  validateImageFile,
+  validateStrongPassword,
+} from '../lib/supabase';
 
 interface AdminPanelProps {
   currentRole: UserRole;
@@ -149,8 +153,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setImagePreview(null);
       return;
     }
-    if (!file.type.startsWith('image/')) {
-      showNotice('Lütfen geçerli bir görsel dosyası seçin.');
+    const validation = validateImageFile(file);
+    if (!validation.valid) {
+      showNotice(validation.error || 'Lütfen geçerli bir görsel dosyası seçin.');
       return;
     }
     setImageFile(file);
@@ -191,12 +196,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleEditImageSelect = (file: File | null) => {
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setEditError('Lütfen geçerli bir görsel dosyası seçin (PNG, JPG, WEBP vb.).');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setEditError("Seçilen görsel 5 MB'dan küçük olmalıdır.");
+    const validation = validateImageFile(file);
+    if (!validation.valid) {
+      setEditError(validation.error || 'Lütfen geçerli bir görsel dosyası seçin (JPG, PNG, WEBP).');
       return;
     }
     setEditError(null);
@@ -436,9 +438,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     e.preventDefault();
     if (!userName.trim() || !userCode.trim()) return;
 
+    const emailToUse = userEmail.trim().toLowerCase();
+    if (!emailToUse || !emailToUse.includes('@')) {
+      showNotice('Hata: Geçerli bir personel e-posta adresi giriniz.');
+      return;
+    }
+
+    const pwCheck = validateStrongPassword(userPassword);
+    if (!pwCheck.valid) {
+      showNotice(`Güvenlik Uyarısı: ${pwCheck.error}`);
+      return;
+    }
+
     setIsSubmittingUser(true);
-    const emailToUse = userEmail.trim() || `${userCode.trim().toLowerCase()}@careup.local`;
-    const passwordToUse = userPassword.trim() || 'CareUp2026!';
+    const passwordToUse = userPassword.trim();
 
     const created: WarehouseUser = {
       id: `usr-${Date.now()}`,
@@ -451,7 +464,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
 
     try {
-      await onAddUser(created, passwordToUse);
+      const res = await onAddUser(created, passwordToUse);
+      if (res && !res.success) {
+        showNotice(`Hata: ${res.error || 'Kullanıcı oluşturulamadı.'}`);
+        return;
+      }
       showNotice(`"${created.name}" (${created.role}) için log-in hesabı (${emailToUse}) başarıyla oluşturuldu.`);
       setUserName('');
       setUserCode(`OP-${Math.floor(110 + Math.random() * 890)}`);
@@ -466,6 +483,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleExecutePasswordReset = async () => {
     if (!selectedUserForPasswordReset || !resetPasswordText.trim()) return;
+    const pwCheck = validateStrongPassword(resetPasswordText);
+    if (!pwCheck.valid) {
+      showNotice(`Güvenlik Uyarısı: ${pwCheck.error}`);
+      return;
+    }
     if (onResetPassword && selectedUserForPasswordReset.authUserId) {
       const res = await onResetPassword(selectedUserForPasswordReset.authUserId, resetPasswordText.trim());
       if (res.success) {
@@ -474,7 +496,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         showNotice(`Şifre güncellenemedi: ${res.error}`);
       }
     } else {
-      showNotice(`${selectedUserForPasswordReset.name} kullanıcısının şifresi yerel olarak güncellendi.`);
+      showNotice('Hata: Bu personel kaydı bir kimlik doğrulama (Auth) hesabına bağlı değil.');
     }
     setSelectedUserForPasswordReset(null);
     setResetPasswordText('');
@@ -680,7 +702,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <input
                       id="admin-pe-image"
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={(e) => handleImageSelect(e.target.files?.[0] || null)}
                       className="hidden"
                     />
@@ -1345,11 +1367,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <div className="relative">
                     <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
                     <input
-                      type="text"
+                      type="password"
                       required
+                      minLength={8}
+                      autoComplete="new-password"
                       value={userPassword}
                       onChange={(e) => setUserPassword(e.target.value)}
-                      placeholder="Güvenli şifre belirleyin"
+                      placeholder="En az 8 krk, büyük/küçük harf ve rakam"
                       className="w-full pl-8 pr-3 py-2 rounded-lg bg-white border border-slate-300 text-xs font-mono text-slate-900 focus:outline-none focus:border-teal-600"
                     />
                   </div>
@@ -1402,10 +1426,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
                 <div className="flex items-center gap-2">
                   <input
-                    type="text"
+                    type="password"
+                    minLength={8}
+                    autoComplete="new-password"
                     value={resetPasswordText}
                     onChange={(e) => setResetPasswordText(e.target.value)}
-                    placeholder="Yeni şifreyi giriniz (Örn: YeniSifre2026!)"
+                    placeholder="Yeni güçlü şifre (min 8 krk, A-z, 0-9)"
                     className="flex-1 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-xs font-mono text-slate-900 focus:outline-none"
                   />
                   <button
@@ -1597,7 +1623,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <input
                           id="admin-edit-product-image"
                           type="file"
-                          accept="image/*"
+                          accept="image/jpeg,image/png,image/webp"
                           onChange={(e) => handleEditImageSelect(e.target.files?.[0] || null)}
                           className="hidden"
                         />
@@ -1622,7 +1648,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <input
                       id="admin-edit-product-image-empty"
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={(e) => handleEditImageSelect(e.target.files?.[0] || null)}
                       className="hidden"
                     />

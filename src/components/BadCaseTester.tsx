@@ -26,7 +26,7 @@ export const BadCaseTester: React.FC<BadCaseTesterProps> = ({
     {
       id: 'SCENARIO_EXPIRED_EXIT',
       code: 'ERR-02',
-      label: 'Miadı Yakın (&lt;30g) Çıkış Kısıtı',
+      label: 'Miadı Yakın (<30g) Çıkış Kısıtı',
       category: 'FEFO / GMP Protokolü',
     },
     {
@@ -93,10 +93,9 @@ export const BadCaseTester: React.FC<BadCaseTesterProps> = ({
                 <span>{sc.code}</span>
                 <Play className="w-2.5 h-2.5 text-slate-500 group-hover:text-emerald-400 transition-colors" />
               </div>
-              <p
-                className="text-xs font-semibold text-slate-200 group-hover:text-white mt-1 leading-tight"
-                dangerouslySetInnerHTML={{ __html: sc.label }}
-              />
+              <p className="text-xs font-semibold text-slate-200 group-hover:text-white mt-1 leading-tight">
+                {sc.label}
+              </p>
             </div>
             <span className="text-2xs text-slate-400 font-mono mt-2 block truncate">
               {sc.category}

@@ -29,7 +29,7 @@ import {
   cartonsToUnits,
 } from '../data/mockData';
 import { CameraBarcodeScanner } from './CameraBarcodeScanner';
-import { uploadProductImage } from '../lib/supabase';
+import { uploadProductImage, validateImageFile } from '../lib/supabase';
 
 interface ProductEntryPanelProps {
   currentRole: UserRole;
@@ -98,12 +98,9 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
       setImagePreview(null);
       return;
     }
-    if (!file.type.startsWith('image/')) {
-      showFeedback('error', 'Lütfen geçerli bir görsel dosyası seçin (PNG, JPG, WEBP vb.).');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      showFeedback('error', 'Seçilen görsel 5 MB\'dan küçük olmalıdır.');
+    const validation = validateImageFile(file);
+    if (!validation.valid) {
+      showFeedback('error', validation.error || 'Lütfen geçerli bir görsel dosyası seçin (JPG, PNG, WEBP).');
       return;
     }
     setImageFile(file);
@@ -529,7 +526,7 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
                     <input
                       id="pe-image"
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={(e) => handleImageSelect(e.target.files?.[0] || null)}
                       className="hidden"
                     />
@@ -544,7 +541,7 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
                     <input
                       id="pe-image-camera"
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       capture="environment"
                       onChange={(e) => handleImageSelect(e.target.files?.[0] || null)}
                       className="hidden"

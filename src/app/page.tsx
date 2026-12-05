@@ -56,6 +56,7 @@ import {
 } from '@/data/mockData';
 import {
   getSupabaseClient,
+  getAuthenticatedWarehouseUser,
   fetchAllWarehouseData,
   adminCreateStaffAccount,
   adminResetStaffPassword,
@@ -161,6 +162,7 @@ export default function WmsDashboard() {
   const [operationRequests, setOperationRequests] = useState<OperationRequest[]>([]);
 
   const [currentUser, setCurrentUser] = useState<WarehouseUser | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [preselectedLot, setPreselectedLot] = useState<string | null>(null);
   const currentRole: UserRole = currentUser?.role || 'Depo Çalışanı';
@@ -359,33 +361,42 @@ export default function WmsDashboard() {
     }
   }, [activeScreen, currentRole]);
 
-  // Load persisted data from Supabase (with localStorage fallback) and check auth
+  const clearLocalWarehouseCache = () => {
+    try {
+      localStorage.removeItem('careup_auth_user');
+      localStorage.removeItem('careup_products_v4');
+      localStorage.removeItem('careup_transactions_v4');
+      localStorage.removeItem('careup_shelves_v4');
+      localStorage.removeItem('careup_users_v4');
+      localStorage.removeItem('careup_rules_v4');
+      localStorage.removeItem('careup_operation_requests_v4');
+    } catch {}
+  };
+
+  // Verify real Supabase Auth JWT session first; NEVER load data or trust localStorage before auth
   useEffect(() => {
     let isMounted = true;
 
-    // Load saved auth user
-    let initialAuthUser: WarehouseUser | null = null;
+    // Eski güvensiz localStorage oturum anahtarını temizle
     try {
-      const savedAuth = localStorage.getItem('careup_auth_user');
-      if (savedAuth) {
-        const parsed: WarehouseUser = JSON.parse(savedAuth);
-        initialAuthUser = parsed;
-        setCurrentUser(parsed);
-      }
+      localStorage.removeItem('careup_auth_user');
+      localStorage.removeItem('careup_users_v4');
     } catch {}
 
-    async function loadInitialData() {
+    async function loadWarehouseDataForUser(authenticatedUser: WarehouseUser) {
       setIsLoadingData(true);
       try {
         const remote = await fetchAllWarehouseData(
-          initialAuthUser?.role || 'Depo Çalışanı',
-          initialAuthUser?.id
+          authenticatedUser.role,
+          authenticatedUser.id
         );
-        if (isMounted) {
-          let resolvedShelves = remote.shelves;
-          if (resolvedShelves.length === 0) {
+        if (!isMounted) return;
+
+        let resolvedShelves = remote.shelves;
+        if (resolvedShelves.length === 0) {
+          if (authenticatedUser.role === 'Admin') {
             try {
-              const sb = getSupabaseClient('Admin');
+              const sb = getSupabaseClient();
               const { error: seedErr } = await sb.from('shelf_locations').upsert(
                 DEFAULT_SHELVES.map((s) => ({
                   id: s.id,
@@ -400,22 +411,24 @@ export default function WmsDashboard() {
               if (!seedErr) {
                 resolvedShelves = DEFAULT_SHELVES;
               }
-            } catch (seedCatchErr) {
-              console.warn('Varsayilan raflar otomatik tanimlanirken hata:', seedCatchErr);
+            } catch {
               resolvedShelves = DEFAULT_SHELVES;
             }
           } else {
-            // Mevcut veritabanında A1, B2 veya C1 ambar karantina bölümü yoksa otomatik ekle
-            const missingZoneQuarantines = WAREHOUSE_QUARANTINE_SHELVES.filter(
-              (qs) =>
-                !resolvedShelves.some(
-                  (existing) =>
-                    existing.zone === qs.zone && isQuarantineShelf(existing)
-                )
-            );
-            if (missingZoneQuarantines.length > 0) {
+            resolvedShelves = DEFAULT_SHELVES;
+          }
+        } else {
+          const missingZoneQuarantines = WAREHOUSE_QUARANTINE_SHELVES.filter(
+            (qs) =>
+              !resolvedShelves.some(
+                (existing) =>
+                  existing.zone === qs.zone && isQuarantineShelf(existing)
+              )
+          );
+          if (missingZoneQuarantines.length > 0) {
+            if (authenticatedUser.role === 'Admin') {
               try {
-                const sb = getSupabaseClient('Admin');
+                const sb = getSupabaseClient();
                 await sb.from('shelf_locations').upsert(
                   missingZoneQuarantines.map((s) => ({
                     id: s.id,
@@ -427,67 +440,64 @@ export default function WmsDashboard() {
                   })),
                   { onConflict: 'id', ignoreDuplicates: true }
                 );
-              } catch (qErr) {
-                console.warn('Ambar karantina raflari eklenirken hata:', qErr);
-              }
-              resolvedShelves = [...resolvedShelves, ...missingZoneQuarantines];
+              } catch {}
             }
+            resolvedShelves = [...resolvedShelves, ...missingZoneQuarantines];
           }
-
-          setUsers(remote.users);
-          setShelves(resolvedShelves);
-          setProducts(remote.products);
-          setSelectedProduct((prev) => (prev ? remote.products.find((p) => p.id === prev.id) || null : null));
-          setTransactions(remote.transactions);
-          if (remote.systemRules) setSystemRules(remote.systemRules);
-          if (remote.operationRequests !== null) {
-            setOperationRequests(remote.operationRequests);
-            try {
-              localStorage.setItem(
-                'careup_operation_requests_v4',
-                JSON.stringify(remote.operationRequests)
-              );
-            } catch {}
-          } else {
-            try {
-              const savedReqs = localStorage.getItem('careup_operation_requests_v4');
-              if (savedReqs) setOperationRequests(JSON.parse(savedReqs));
-            } catch {}
-          }
-
-          // Eşleşen oturum kullanıcısını canlı veritabanı ile senkronize et
-          const savedAuth = localStorage.getItem('careup_auth_user');
-          if (savedAuth) {
-            try {
-              const parsed: WarehouseUser = JSON.parse(savedAuth);
-              const freshUser = remote.users.find(
-                (u) => u.id === parsed.id || u.employeeCode === parsed.employeeCode || u.email === parsed.email
-              );
-              if (freshUser) {
-                setCurrentUser(freshUser);
-                localStorage.setItem('careup_auth_user', JSON.stringify(freshUser));
-              }
-            } catch {}
-          }
-          setIsLoadingData(false);
-          return;
         }
+
+        setUsers(remote.users);
+        setShelves(resolvedShelves);
+        setProducts(remote.products);
+        setSelectedProduct((prev) =>
+          prev ? remote.products.find((p) => p.id === prev.id) || null : null
+        );
+        setTransactions(remote.transactions);
+        if (remote.systemRules) setSystemRules(remote.systemRules);
+        if (remote.operationRequests !== null) {
+          setOperationRequests(remote.operationRequests);
+          try {
+            localStorage.setItem(
+              'careup_operation_requests_v4',
+              JSON.stringify(remote.operationRequests)
+            );
+          } catch {}
+        }
+
+        const freshUser = remote.users.find(
+          (u) => u.id === authenticatedUser.id || u.authUserId === authenticatedUser.authUserId
+        );
+        if (freshUser) {
+          if (!freshUser.isActive) {
+            await getSupabaseClient().auth.signOut();
+            clearLocalWarehouseCache();
+            setCurrentUser(null);
+            setIsLoadingData(false);
+            return;
+          }
+          setCurrentUser(freshUser);
+        }
+
+        setIsLoadingData(false);
+        return;
       } catch (err) {
-        console.warn('Supabase baglantisi veya tablolar yuklenirken yerel veri kullaniliyor:', err);
+        console.warn('Supabase verileri yüklenirken bağlantı hatası:', err);
       }
 
+      // Yalnızca oturumu doğrulanmış kullanıcı için çevrimdışı önbellek yedeği (PII/kullanıcı listesi hariç)
       try {
         const savedProducts = localStorage.getItem('careup_products_v4');
         const savedTransactions = localStorage.getItem('careup_transactions_v4');
         const savedShelves = localStorage.getItem('careup_shelves_v4');
-        const savedUsers = localStorage.getItem('careup_users_v4');
         const savedRules = localStorage.getItem('careup_rules_v4');
         const savedRequests = localStorage.getItem('careup_operation_requests_v4');
 
         if (savedProducts) {
           const parsedP = JSON.parse(savedProducts);
           setProducts(parsedP);
-          setSelectedProduct((prev) => (prev ? parsedP.find((p: Product) => p.id === prev.id) || null : null));
+          setSelectedProduct((prev) =>
+            prev ? parsedP.find((p: Product) => p.id === prev.id) || null : null
+          );
         }
         if (savedTransactions) setTransactions(JSON.parse(savedTransactions));
         if (savedShelves) {
@@ -506,19 +516,71 @@ export default function WmsDashboard() {
         } else {
           setShelves(DEFAULT_SHELVES);
         }
-        if (savedUsers) setUsers(JSON.parse(savedUsers));
         if (savedRules) setSystemRules(JSON.parse(savedRules));
         if (savedRequests) setOperationRequests(JSON.parse(savedRequests));
-      } catch (e) {
-        console.warn('LocalStorage load warning', e);
+      } catch {
+        // Önbellek okunamazsa temiz başla
       } finally {
         if (isMounted) setIsLoadingData(false);
       }
     }
 
-    loadInitialData();
+    async function initializeSecureSession() {
+      setIsCheckingAuth(true);
+      try {
+        const { user: verifiedUser } = await getAuthenticatedWarehouseUser();
+        if (!isMounted) return;
+
+        if (!verifiedUser) {
+          clearLocalWarehouseCache();
+          setCurrentUser(null);
+          setProducts([]);
+          setTransactions([]);
+          setShelves([]);
+          setUsers([]);
+          setOperationRequests([]);
+          setSelectedProduct(null);
+          setIsCheckingAuth(false);
+          setIsLoadingData(false);
+          return;
+        }
+
+        setCurrentUser(verifiedUser);
+        setIsCheckingAuth(false);
+        await loadWarehouseDataForUser(verifiedUser);
+      } catch {
+        if (isMounted) {
+          clearLocalWarehouseCache();
+          setCurrentUser(null);
+          setIsCheckingAuth(false);
+          setIsLoadingData(false);
+        }
+      }
+    }
+
+    initializeSecureSession();
+
+    let unsubscribeAuth: (() => void) | null = null;
+    try {
+      const sb = getSupabaseClient();
+      const { data: authListener } = sb.auth.onAuthStateChange((event) => {
+        if (event === 'SIGNED_OUT' && isMounted) {
+          clearLocalWarehouseCache();
+          setCurrentUser(null);
+          setProducts([]);
+          setTransactions([]);
+          setShelves([]);
+          setUsers([]);
+          setOperationRequests([]);
+          setSelectedProduct(null);
+        }
+      });
+      unsubscribeAuth = () => authListener.subscription.unsubscribe();
+    } catch {}
+
     return () => {
       isMounted = false;
+      if (unsubscribeAuth) unsubscribeAuth();
     };
   }, []);
 
@@ -582,10 +644,16 @@ export default function WmsDashboard() {
 
   const handleLogout = async () => {
     setCurrentUser(null);
-    localStorage.removeItem('careup_auth_user');
+    setProducts([]);
+    setTransactions([]);
+    setShelves([]);
+    setUsers([]);
+    setOperationRequests([]);
+    setSelectedProduct(null);
+    clearLocalWarehouseCache();
     navigateToScreen('HOME', true);
     try {
-      const sb = getSupabaseClient('Admin');
+      const sb = getSupabaseClient();
       await sb.auth.signOut();
     } catch {}
   };
@@ -606,7 +674,7 @@ export default function WmsDashboard() {
       localStorage.setItem('careup_products_v4', JSON.stringify(nextProducts));
       localStorage.setItem('careup_transactions_v4', JSON.stringify(nextTransactions));
       localStorage.setItem('careup_shelves_v4', JSON.stringify(nextShelves));
-      localStorage.setItem('careup_users_v4', JSON.stringify(nextUsers));
+      // GÜVENLİK: Personel e-posta / rol listesi (PII) localStorage'a yazılmaz
       localStorage.setItem('careup_rules_v4', JSON.stringify(nextRules));
     } catch (e) {
       console.warn('LocalStorage save warning', e);
@@ -1974,48 +2042,38 @@ export default function WmsDashboard() {
     if (currentRole !== 'Admin') {
       return { success: false, error: 'Yetkisiz İşlem: Yalnızca Admin kullanıcı hesabı tanımlayabilir.' };
     }
-    if (isOnline && password && newUser.email) {
-      try {
-        const rpcRes: any = await adminCreateStaffAccount({
-          email: newUser.email,
-          password: password,
-          name: newUser.name,
-          employeeCode: newUser.employeeCode,
-          role: newUser.role,
-          assignedZone: newUser.assignedZone,
-        });
-
-        const syncedUser: WarehouseUser = {
-          ...newUser,
-          id: rpcRes?.id || newUser.id,
-          authUserId: rpcRes?.auth_user_id || undefined,
-        };
-
-        const next = [...users, syncedUser];
-        persistData(products, transactions, shelves, next);
-        return { success: true };
-      } catch (err: any) {
-        console.warn('Supabase admin_create_staff_account RPC:', err);
-      }
+    if (!isOnline) {
+      return { success: false, error: 'Çevrimdışı modda yeni personel giriş hesabı oluşturulamaz.' };
+    }
+    if (!password || !newUser.email) {
+      return { success: false, error: 'Personel e-posta adresi ve güçlü giriş şifresi zorunludur.' };
     }
 
-    const next = [...users, newUser];
-    persistData(products, transactions, shelves, next);
-
-    const sb = getSupabaseClient(currentRole);
-    sb.from('warehouse_users')
-      .insert({
-        id: newUser.id,
+    try {
+      const rpcRes: any = await adminCreateStaffAccount({
+        email: newUser.email,
+        password: password,
         name: newUser.name,
-        employee_code: newUser.employeeCode,
-        email: newUser.email || `${newUser.employeeCode.toLowerCase()}@careup.local`,
+        employeeCode: newUser.employeeCode,
         role: newUser.role,
-        assigned_zone: newUser.assignedZone,
-        is_active: newUser.isActive,
-      })
-      .then();
+        assignedZone: newUser.assignedZone,
+      });
 
-    return { success: true };
+      const syncedUser: WarehouseUser = {
+        ...newUser,
+        id: rpcRes?.id || newUser.id,
+        authUserId: rpcRes?.auth_user_id || undefined,
+      };
+
+      const next = [...users, syncedUser];
+      persistData(products, transactions, shelves, next);
+      return { success: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Personel giriş hesabı oluşturulamadı. Veritabanı yetkilerinizi kontrol edin.',
+      };
+    }
   };
 
   const handleDeleteUser = async (userId: string) => {
@@ -2375,10 +2433,10 @@ export default function WmsDashboard() {
           description:
             'Kendi işlemlerinizi ve depo çalışanlarının hareketlerini inceleyin; hatalı kayıtları Ters Kayıt ile geri alın.',
           icon: History,
-          badge: `${visibleTransactions.length} Hareket Kaydı (Geri Alma Açık)`,
+          badge: `${visibleTransactions.length} Hareket Kaydı`,
           iconTheme: 'text-slate-700 bg-slate-100 border-slate-300',
           hoverBorder: 'hover:border-slate-500',
-          stat: `${visibleTransactions.length} Kayıt (Geri Alma Açık)`,
+          stat: `${visibleTransactions.length} Kayıt`,
           actionLabel: 'Denetim İzi',
           onClick: () => navigateToScreen('AUDIT_LOG'),
         },
@@ -2455,13 +2513,22 @@ export default function WmsDashboard() {
     ];
   })();
 
+  if (isCheckingAuth) {
+    return (
+      <div className="min-h-screen flex flex-col justify-center items-center bg-[#F3F6F8] p-6 text-slate-600">
+        <div className="w-8 h-8 rounded-full border-2 border-teal-700 border-t-transparent animate-spin mb-3" />
+        <p className="text-xs font-semibold tracking-wide text-slate-500">
+          Oturum güvenliği doğrulanıyor...
+        </p>
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <LoginScreen
-        users={users}
         onLoginSuccess={(user) => {
           setCurrentUser(user);
-          localStorage.setItem('careup_auth_user', JSON.stringify(user));
           navigateToScreen('HOME', true);
           refreshWarehouseData(user);
         }}

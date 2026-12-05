@@ -42,16 +42,24 @@ CREATE INDEX IF NOT EXISTS idx_operation_requests_product_lock
 ALTER TABLE public.operation_requests ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Tum_Roller_Okuma_OperationRequests" ON public.operation_requests;
-CREATE POLICY "Tum_Roller_Okuma_OperationRequests" ON public.operation_requests
-  FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Aktif_Personel_Okuma_OperationRequests" ON public.operation_requests;
+CREATE POLICY "Aktif_Personel_Okuma_OperationRequests" ON public.operation_requests
+  FOR SELECT TO authenticated
+  USING (auth.uid() IS NOT NULL AND public.get_current_user_role() IS NOT NULL);
 
 DROP POLICY IF EXISTS "Personel_Talep_Olusturma" ON public.operation_requests;
 CREATE POLICY "Personel_Talep_Olusturma" ON public.operation_requests
-  FOR INSERT WITH CHECK (public.get_current_user_role() IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin'));
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.get_current_user_role() IN ('Depo Çalışanı', 'Depo Sorumlusu', 'Admin')
+    AND requested_by_role = public.get_current_user_role()
+    AND requested_by_id = public.get_current_warehouse_user_id()
+  );
 
 DROP POLICY IF EXISTS "Sorumlu_Ve_Admin_Talep_Onay_Red" ON public.operation_requests;
 CREATE POLICY "Sorumlu_Ve_Admin_Talep_Onay_Red" ON public.operation_requests
-  FOR UPDATE USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
+  FOR UPDATE TO authenticated
+  USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
   WITH CHECK (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'));
 
 COMMIT;

@@ -10,57 +10,252 @@ import {
   OperationRequest,
 } from '@/data/mockData';
 
-const SUPABASE_URL =
-  process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://acpvtauhvofytdidegix.supabase.co';
-
-const SUPABASE_ANON_KEY =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFjcHZ0YXVodm9meXRkaWRlZ2l4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNjk0MDgsImV4cCI6MjExMDk0NTQwOH0.F--IV_2FyTxhyLjvu680m5ENmdvmpKWTT491tSKi4WM';
-
 /**
- * HTTP başlıkları (Fetch API Headers) yalnızca ISO-8859-1 (ASCII) karakter kabul eder.
- * 'Depo Çalışanı' değerindeki 'ı' ve 'ş' karakterleri ByteString hatası fırlattığı için
- * başlık değeri ASCII'ye dönüştürülür (PostgreSQL get_current_user_role() bunu 'Depo Çalışanı' olarak çözer).
+ * Ortam değişkenlerinden Supabase yapılandırmasını okur.
+ * GÜVENLİK: Kaynak kodda hiçbir URL veya API anahtarı sabit (hardcoded) olarak tutulmaz.
  */
-function toAsciiRoleHeader(role: UserRole): string {
-  if (role === 'Depo Çalışanı') return 'Depo Calisani';
-  return role;
+function resolveSupabaseConfig(): { url: string; anonKey: string } {
+  const url = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const anonKey = (
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+
+  if (!url || !anonKey) {
+    throw new Error(
+      'Supabase yapılandırması eksik. NEXT_PUBLIC_SUPABASE_URL ve NEXT_PUBLIC_SUPABASE_ANON_KEY ortam değişkenlerini (.env.local / Vercel) tanımlayınız.'
+    );
+  }
+
+  const isAllowedOrigin =
+    url.startsWith('https://') ||
+    url.startsWith('http://localhost') ||
+    url.startsWith('http://127.0.0.1');
+
+  if (!isAllowedOrigin) {
+    throw new Error('Geçersiz NEXT_PUBLIC_SUPABASE_URL: HTTPS protokolü zorunludur.');
+  }
+
+  return { url, anonKey };
 }
 
+let cachedClient: SupabaseClient | null = null;
+
 /**
- * Aktif kullanıcı rolünü (x-careup-role) ve kullanıcı kimliğini (x-careup-user-id)
- * HTTP başlığı olarak gönderen ve RLS fonksiyonlarıyla konuşan istemci oluşturucu.
+ * Tekil (singleton) Supabase istemcisini döndürür.
+ * GÜVENLİK: Kimlik ve rol doğrulaması manipüle edilebilir özel HTTP başlıklarıyla
+ * değil, yalnızca Supabase Auth JWT oturumu (auth.uid()) üzerinden yapılır.
  */
 export function getSupabaseClient(
-  role: UserRole = 'Admin',
-  userId?: string
+  _role?: UserRole,
+  _userId?: string
 ): SupabaseClient {
-  const headers: Record<string, string> = {
-    'x-careup-role': toAsciiRoleHeader(role),
-  };
-  if (userId) {
-    // HTTP header'ları ASCII karakter kabul ettiği için güvenli temizleme
-    headers['x-careup-user-id'] = userId.replace(/[^\x20-\x7E]/g, '');
+  if (!cachedClient) {
+    const { url, anonKey } = resolveSupabaseConfig();
+    cachedClient = createClient(url, anonKey, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+      },
+    });
   }
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    global: {
-      headers,
-    },
-  });
+  return cachedClient;
 }
 
-export const supabase = getSupabaseClient('Admin');
+/**
+ * Yüklenen ürün görselleri için sıkı MIME tipi ve boyut doğrulaması.
+ * SVG (image/svg+xml) XSS riski nedeniyle bilinçli olarak engellenir.
+ */
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+export const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+export function validateImageFile(file: File): { valid: boolean; error?: string } {
+  if (!ALLOWED_IMAGE_MIME_TYPES.includes(file.type as any)) {
+    return {
+      valid: false,
+      error: 'Yalnızca JPG, PNG veya WEBP formatında görsel yüklenebilir (SVG/HTML engellenir).',
+    };
+  }
+  if (file.size <= 0 || file.size > MAX_IMAGE_SIZE_BYTES) {
+    return {
+      valid: false,
+      error: "Seçilen görsel 5 MB'dan küçük olmalıdır.",
+    };
+  }
+  return { valid: true };
+}
 
 /**
- * Supabase'den tüm depo verilerini (Ürünler + Partiler, Hareketler, Raflar, Personel, Kurallar) çeker.
- * Hareket geçmişi (transactions) aktif kullanıcının rolü ve kimliğiyle (RLS) filtrelenir.
+ * Personel hesapları için güçlü parola politikası doğrulaması.
+ */
+export function validateStrongPassword(password: string): { valid: boolean; error?: string } {
+  const pw = password.trim();
+  if (pw.length < 8) {
+    return { valid: false, error: 'Şifre en az 8 karakter uzunluğunda olmalıdır.' };
+  }
+  if (!/[A-Z]/.test(pw) || !/[a-z]/.test(pw) || !/[0-9]/.test(pw)) {
+    return {
+      valid: false,
+      error: 'Şifre en az 1 büyük harf, 1 küçük harf ve 1 rakam içermelidir.',
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Giriş ekranındaki "Hızlı Seçim" listesi için aktif personel özetini getirir.
+ * Önce sıkılaştırılmış RPC (list_quick_login_staff) denenir; henüz migre edilmemişse
+ * mevcut tablodan yalnızca aktif personel alanları okunur.
+ */
+export async function fetchQuickLoginStaff(): Promise<WarehouseUser[]> {
+  try {
+    const client = getSupabaseClient();
+    const { data: rpcData, error: rpcError } = await client.rpc('list_quick_login_staff');
+
+    if (!rpcError && Array.isArray(rpcData)) {
+      return rpcData.map((u: any) => ({
+        id: u.id,
+        name: u.name,
+        employeeCode: u.employee_code,
+        email: u.email,
+        role: u.role as UserRole,
+        assignedZone: u.assigned_zone,
+        isActive: u.is_active !== false,
+      }));
+    }
+
+    const { data, error } = await client
+      .from('warehouse_users')
+      .select('id, name, employee_code, email, role, assigned_zone, is_active')
+      .eq('is_active', true)
+      .order('created_at', { ascending: true });
+
+    if (error || !Array.isArray(data)) {
+      return [];
+    }
+
+    return data.map((u: any) => ({
+      id: u.id,
+      name: u.name,
+      employeeCode: u.employee_code,
+      email: u.email,
+      role: u.role as UserRole,
+      assignedZone: u.assigned_zone,
+      isActive: u.is_active !== false,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Sicil kodu ile giriş yapılmak istendiğinde, warehouse_users tablosunu anonim
+ * erişime açmadan yalnızca ilgili aktif personelin e-postasını güvenli RPC ile çözer.
+ */
+export async function resolveLoginEmail(
+  identifier: string
+): Promise<{ email: string | null; rpcMissing?: boolean }> {
+  const cleaned = identifier.trim();
+  if (!cleaned) return { email: null };
+  if (cleaned.includes('@')) {
+    return { email: cleaned.toLowerCase() };
+  }
+
+  const client = getSupabaseClient();
+  const { data, error } = await client.rpc('resolve_login_email', {
+    p_identifier: cleaned.toUpperCase(),
+  });
+
+  if (error) {
+    const isMissingFn =
+      error.code === 'PGRST202' ||
+      error.code === '42883' ||
+      /resolve_login_email/i.test(error.message || '');
+    return { email: null, rpcMissing: isMissingFn };
+  }
+
+  return { email: typeof data === 'string' && data.includes('@') ? data.toLowerCase() : null };
+}
+
+/**
+ * Aktif Supabase Auth JWT oturumunu sunucu tarafında doğrular (getUser) ve
+ * veritabanındaki aktif warehouse_users profilini döndürür.
+ */
+export async function getAuthenticatedWarehouseUser(): Promise<{
+  user: WarehouseUser | null;
+  inactive?: boolean;
+}> {
+  const client = getSupabaseClient();
+  const { data: authData, error: authError } = await client.auth.getUser();
+
+  if (authError || !authData?.user) {
+    return { user: null };
+  }
+
+  const authUser = authData.user;
+
+  // 1. Öncelik: auth_user_id ile kesin eşleşme (parametrik, enjeksiyona kapalı)
+  let { data: profile } = await client
+    .from('warehouse_users')
+    .select('id, auth_user_id, name, employee_code, email, role, assigned_zone, is_active')
+    .eq('auth_user_id', authUser.id)
+    .maybeSingle();
+
+  // 2. Yedek: auth_user_id henüz bağlanmamışsa e-posta ile kesin eşleşme
+  if (!profile && authUser.email) {
+    const byEmail = await client
+      .from('warehouse_users')
+      .select('id, auth_user_id, name, employee_code, email, role, assigned_zone, is_active')
+      .eq('email', authUser.email.toLowerCase())
+      .maybeSingle();
+    profile = byEmail.data;
+  }
+
+  if (!profile) {
+    return { user: null };
+  }
+
+  if (!profile.is_active) {
+    await client.auth.signOut();
+    return { user: null, inactive: true };
+  }
+
+  return {
+    user: {
+      id: profile.id,
+      authUserId: profile.auth_user_id || authUser.id,
+      name: profile.name,
+      employeeCode: profile.employee_code,
+      email: profile.email,
+      role: profile.role as UserRole,
+      assignedZone: profile.assigned_zone,
+      isActive: profile.is_active,
+    },
+  };
+}
+
+/**
+ * Supabase'den kimliği doğrulanmış oturum kapsamında depo verilerini çeker.
+ * Tüm filtrelemeler PostgreSQL RLS (auth.uid() + rol) tarafından sunucu tarafında zorunlu kılınır.
  */
 export async function fetchAllWarehouseData(
-  role: UserRole = 'Depo Çalışanı',
-  userId?: string
+  _role?: UserRole,
+  _userId?: string
 ) {
-  const client = getSupabaseClient(role, userId);
+  const client = getSupabaseClient();
 
   const [productsRes, batchesRes, transactionsRes, shelvesRes, usersRes, rulesRes, requestsRes] =
     await Promise.all([
@@ -68,7 +263,10 @@ export async function fetchAllWarehouseData(
       client.from('batches').select('*').order('expiry_date', { ascending: true }),
       client.from('transactions').select('*').order('created_at', { ascending: false }),
       client.from('shelf_locations').select('*').order('code', { ascending: true }),
-      client.from('warehouse_users').select('*').order('created_at', { ascending: true }),
+      client
+        .from('warehouse_users')
+        .select('id, auth_user_id, name, employee_code, email, role, assigned_zone, is_active')
+        .order('created_at', { ascending: true }),
       client.from('system_rules').select('*').eq('id', 1).maybeSingle(),
       client.from('operation_requests').select('*').order('created_at', { ascending: false }),
     ]);
@@ -213,11 +411,11 @@ export async function fetchAllWarehouseData(
  */
 export async function insertTransactionToSupabase(
   trx: Transaction,
-  role: UserRole,
-  userId?: string
+  _role?: UserRole,
+  _userId?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const sb = getSupabaseClient(role, userId);
+    const sb = getSupabaseClient();
     const basePayload = {
       id: trx.id,
       timestamp: trx.timestamp,
@@ -250,20 +448,16 @@ export async function insertTransactionToSupabase(
       return { success: true };
     }
 
-    // Eğer yeni sütunlar veritabanında henüz yoksa temel sütunlarla tekrar dene
     if (error.code === 'PGRST204' || error.code === '42703' || /column/i.test(error.message || '')) {
       const { error: fallbackError } = await sb.from('transactions').insert(basePayload);
       if (!fallbackError) {
         return { success: true };
       }
-      console.warn('Supabase transaction fallback insert error:', fallbackError.message);
       return { success: false, error: fallbackError.message };
     }
 
-    console.warn('Supabase transaction insert error:', error.message);
     return { success: false, error: error.message };
   } catch (err: any) {
-    console.warn('Supabase transaction insert exception:', err?.message || err);
     return { success: false, error: err?.message || String(err) };
   }
 }
@@ -271,15 +465,14 @@ export async function insertTransactionToSupabase(
 /**
  * Yalnızca operation_requests tablosunu Supabase'den çeker (hafif senkronizasyon için).
  */
-export async function fetchOperationRequests(role: UserRole = 'Admin'): Promise<OperationRequest[] | null> {
-  const client = getSupabaseClient(role);
+export async function fetchOperationRequests(_role?: UserRole): Promise<OperationRequest[] | null> {
+  const client = getSupabaseClient();
   const { data, error } = await client
     .from('operation_requests')
     .select('*')
     .order('created_at', { ascending: false });
 
   if (error) {
-    console.warn('Supabase operation_requests fetch warning:', error.message);
     return null;
   }
 
@@ -320,10 +513,10 @@ export async function fetchOperationRequests(role: UserRole = 'Admin'): Promise<
  */
 export async function insertOperationRequest(
   req: OperationRequest,
-  role: UserRole
+  _role?: UserRole
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const sb = getSupabaseClient(role);
+    const sb = getSupabaseClient();
     const { error } = await sb.from('operation_requests').insert({
       id: req.id,
       type: req.type,
@@ -345,12 +538,10 @@ export async function insertOperationRequest(
       requested_by_role: req.requestedByRole,
     });
     if (error) {
-      console.warn('Supabase operation_requests insert warning:', error.message);
       return { success: false, error: error.message };
     }
     return { success: true };
   } catch (err: any) {
-    console.warn('Supabase operation_requests insert exception:', err?.message || err);
     return { success: false, error: err?.message || String(err) };
   }
 }
@@ -367,10 +558,10 @@ export async function updateOperationRequestStatus(
     reviewedByRole?: UserRole;
     reviewNote?: string;
   },
-  role: UserRole
+  _role?: UserRole
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const sb = getSupabaseClient(role);
+    const sb = getSupabaseClient();
     const isReopening = updates.status === 'BEKLEMEDE';
     const { error } = await sb
       .from('operation_requests')
@@ -384,12 +575,10 @@ export async function updateOperationRequestStatus(
       })
       .eq('id', reqId);
     if (error) {
-      console.warn('Supabase operation_requests update warning:', error.message);
       return { success: false, error: error.message };
     }
     return { success: true };
   } catch (err: any) {
-    console.warn('Supabase operation_requests update exception:', err?.message || err);
     return { success: false, error: err?.message || String(err) };
   }
 }
@@ -405,14 +594,19 @@ export async function adminCreateStaffAccount(params: {
   role: UserRole;
   assignedZone: string;
 }) {
-  const client = getSupabaseClient('Admin');
+  const pwCheck = validateStrongPassword(params.password);
+  if (!pwCheck.valid) {
+    throw new Error(pwCheck.error);
+  }
+
+  const client = getSupabaseClient();
   const { data, error } = await client.rpc('admin_create_staff_account', {
-    p_email: params.email,
-    p_password: params.password,
-    p_name: params.name,
-    p_employee_code: params.employeeCode,
+    p_email: params.email.trim().toLowerCase(),
+    p_password: params.password.trim(),
+    p_name: params.name.trim(),
+    p_employee_code: params.employeeCode.trim().toUpperCase(),
     p_role: params.role,
-    p_assigned_zone: params.assignedZone,
+    p_assigned_zone: params.assignedZone.trim(),
   });
 
   if (error) throw error;
@@ -423,10 +617,15 @@ export async function adminCreateStaffAccount(params: {
  * Admin: Personelin log-in şifresini sıfırlar.
  */
 export async function adminResetStaffPassword(authUserId: string, newPassword: string) {
-  const client = getSupabaseClient('Admin');
+  const pwCheck = validateStrongPassword(newPassword);
+  if (!pwCheck.valid) {
+    throw new Error(pwCheck.error);
+  }
+
+  const client = getSupabaseClient();
   const { data, error } = await client.rpc('admin_reset_staff_password', {
     p_auth_user_id: authUserId,
-    p_new_password: newPassword,
+    p_new_password: newPassword.trim(),
   });
 
   if (error) throw error;
@@ -437,7 +636,7 @@ export async function adminResetStaffPassword(authUserId: string, newPassword: s
  * Admin: Personeli ve log-in hesabını siler.
  */
 export async function adminDeleteStaff(warehouseUserId: string) {
-  const client = getSupabaseClient('Admin');
+  const client = getSupabaseClient();
   const { data, error } = await client.rpc('admin_delete_staff', {
     p_warehouse_user_id: warehouseUserId,
   });
@@ -447,23 +646,33 @@ export async function adminDeleteStaff(warehouseUserId: string) {
 }
 
 /**
- * Ürün fotoğrafını Supabase Storage 'product-images' bucket'ına yükler.
- * Storage bucket henüz oluşturulmamışsa veya erişim kısıtlıysa Data URL (base64) yedeği döner.
+ * Ürün fotoğrafını sıkı MIME/boyut doğrulamasından geçirerek Supabase Storage 'product-images'
+ * bucket'ına yükler. Storage erişimi kısıtlıysa güvenli Data URL yedeği döner.
  */
-export async function uploadProductImage(file: File, role: UserRole = 'Depo Sorumlusu'): Promise<{ url: string; isStorage: boolean; error?: string }> {
-  const client = getSupabaseClient(role);
-  const fileExt = file.name.split('.').pop() || 'jpg';
-  const cleanExt = fileExt.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const fileName = `prod_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.${cleanExt}`;
-  const filePath = `products/${fileName}`;
+export async function uploadProductImage(
+  file: File,
+  _role?: UserRole
+): Promise<{ url: string; isStorage: boolean; error?: string }> {
+  const validation = validateImageFile(file);
+  if (!validation.valid) {
+    return { url: '', isStorage: false, error: validation.error };
+  }
+
+  const client = getSupabaseClient();
+  const safeExt = MIME_TO_EXT[file.type] || 'jpg';
+  const uniqueId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+  const filePath = `products/prod_${uniqueId}.${safeExt}`;
 
   try {
     const { data, error } = await client.storage
       .from('product-images')
       .upload(filePath, file, {
         cacheControl: '3600',
-        upsert: true,
-        contentType: file.type || 'image/jpeg',
+        upsert: false,
+        contentType: file.type,
       });
 
     if (!error && data?.path) {
@@ -475,19 +684,19 @@ export async function uploadProductImage(file: File, role: UserRole = 'Depo Soru
         return { url: publicData.publicUrl, isStorage: true };
       }
     }
-
-    if (error) {
-      console.warn('Supabase storage upload error, fallback to Data URL:', error.message);
-    }
-  } catch (err: any) {
-    console.warn('Supabase storage exception, fallback to Data URL:', err?.message);
+  } catch {
+    // Storage geçici olarak erişilemiyorsa yerel Data URL yedeğine düşülür
   }
 
-  // Fallback: Local Base64 Data URL
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = () => {
-      resolve({ url: reader.result as string, isStorage: false });
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!/^data:image\/(jpeg|png|webp);base64,/i.test(result)) {
+        resolve({ url: '', isStorage: false, error: 'Desteklenmeyen görsel verisi.' });
+        return;
+      }
+      resolve({ url: result, isStorage: false });
     };
     reader.onerror = () => {
       resolve({ url: '', isStorage: false, error: 'Fotoğraf okunamadı.' });
@@ -495,6 +704,3 @@ export async function uploadProductImage(file: File, role: UserRole = 'Depo Soru
     reader.readAsDataURL(file);
   });
 }
-
-
-
