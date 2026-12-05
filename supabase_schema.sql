@@ -614,6 +614,9 @@ VALUES
   ('sh-c1-01-01', 'RAF-C1-01-01', 'C1', 'C1 Pastil Alanı • 1. Raf • 1. Göz (Pastil & Bitkisel)', 'Kuru Depo (<25°C, <%60 Nem)', true),
   ('sh-c1-01-02', 'RAF-C1-01-02', 'C1', 'C1 Pastil Alanı • 1. Raf • 2. Göz (Bağışıklık Serisi)', 'Kuru Depo (<25°C, <%60 Nem)', true),
   ('sh-c1-02-01', 'RAF-C1-02-01', 'C1', 'C1 Pastil Alanı • 2. Raf • 1. Göz (Hızlı Tüketim)', 'Kuru Depo (<25°C, <%60 Nem)', true),
+  ('sh-a1-kar-01', 'KARANTINA-A1-01', 'A1', 'A1 Ambarı • Karantina Bölümü (İzolasyon & Kontrol)', 'Oda Sıcaklığı İzolasyon (<25°C)', true),
+  ('sh-b2-kar-01', 'KARANTINA-B2-01', 'B2', 'B2 Ambarı • Karantina Bölümü (Serin İzolasyon)', 'Serin Depo İzolasyon (15-22°C)', true),
+  ('sh-c1-kar-01', 'KARANTINA-C1-01', 'C1', 'C1 Ambarı • Karantina Bölümü (Kuru İzolasyon)', 'Kuru Depo İzolasyon (<25°C, <%60 Nem)', true),
   ('sh-kar-01',   'KARANTINA-01', 'KARANTINA', 'Karantina Alanı • 1. Bölüm (Miad & Kalite Kontrol)', 'İzolasyon Alanı (<25°C)', true),
   ('sh-kar-02',   'KARANTINA-02', 'KARANTINA', 'Karantina Alanı • 2. Bölüm (Hasarlı & İade İzolasyon)', 'İzolasyon Alanı (<25°C)', true)
 ON CONFLICT (id) DO NOTHING;

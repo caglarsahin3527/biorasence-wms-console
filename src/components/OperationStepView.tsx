@@ -21,6 +21,8 @@ import {
   X,
   Clock,
   Send,
+  Sparkles,
+  Layers,
 } from 'lucide-react';
 import {
   Product,
@@ -33,6 +35,17 @@ import {
   getTotalStockInCartons,
   getProductDisposalDays,
   getServingLabel,
+  WAREHOUSE_ZONES,
+  WAREHOUSE_ZONE_LABELS,
+  SHELF_CAPACITY_CARTONS,
+  ShelfDistributionPlan,
+  isQuarantineShelf,
+  resolveShelfZone,
+  getShelfOccupancy,
+  getShelfRemainingCapacity,
+  findSameProductConsolidationShelves,
+  planShelfDistribution,
+  buildSplitLotAllocations,
 } from '../data/mockData';
 import { BarcodeScannerCard } from './BarcodeScannerCard';
 
@@ -70,6 +83,7 @@ interface OperationStepViewProps {
       lotNumber: string;
       amount: number;
       sourceShelf: string;
+      targetShelf?: string;
       expiryDate?: string;
     }>;
   }) => { success: boolean; error?: string; isPendingApproval?: boolean; requestId?: string };
@@ -98,8 +112,8 @@ const MODE_META: Record<
     btnClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
   },
   TRANSFER: {
-    title: 'Depo / Raf Transferi',
-    subtitle: 'Seçili partiyi mevcut raftan başka bir rafa veya Karantina alanına aktarın.',
+    title: 'Raf & Ambar Transferi',
+    subtitle: 'Seçili partiyi aynı ambar içindeki raflara veya farklı ambarlara (A1, B2, C1) aktarın.',
     badgeClass: 'text-indigo-800 bg-indigo-50 border-indigo-200',
     btnClass: 'bg-indigo-600 hover:bg-indigo-700 text-white',
   },
@@ -134,6 +148,8 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
   const [targetShelf, setTargetShelf] = useState<string>(
     activeShelves[0]?.code || ''
   );
+  const [targetWarehouseFilter, setTargetWarehouseFilter] = useState<'ALL' | ShelfLocation['zone']>('ALL');
+  const [entryWarehouseFilter, setEntryWarehouseFilter] = useState<'ALL' | ShelfLocation['zone']>('ALL');
   const [entryLotNumber, setEntryLotNumber] = useState<string>('');
   const [entryExpiryDate, setEntryExpiryDate] = useState<string>('');
   const [note, setNote] = useState<string>('');
@@ -146,6 +162,11 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
     canRedirectQuarantine?: boolean;
   } | null>(null);
   const [isImageModalOpen, setIsImageModalOpen] = useState(false);
+  const [distributionSuggestion, setDistributionSuggestion] = useState<{
+    plan: ShelfDistributionPlan;
+    targetZone: ShelfLocation['zone'];
+    sourceReason: 'OVERFLOW' | 'CONSOLIDATION_SPLIT';
+  } | null>(null);
 
   const meta = MODE_META[mode];
 
@@ -220,32 +241,174 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
       (b) => b.lotNumber === selectedLot
     ) || (mode === 'STOK_ÇIKIŞI' ? eligibleFefoBatches[0] : selectedProduct?.batches[0]);
 
+  const activeSourceZone: ShelfLocation['zone'] = selectedProduct
+    ? resolveShelfZone(activeBatch?.shelfLocation, shelves, selectedProduct.zone)
+    : 'A1';
+
   const isActiveBatchQuarantined = Boolean(
     activeBatch &&
-      (activeBatch.isQuarantine || activeBatch.shelfLocation.toUpperCase().includes('KARANTINA'))
+      (activeBatch.isQuarantine || isQuarantineShelf(activeBatch.shelfLocation))
   );
 
-  // Karantinadaki partiler yalnızca diğer Karantina raflarına taşınabilir (diğer depo/raf seçenekleri sunulmaz)
+  const isSourceAbcQuarantine =
+    isActiveBatchQuarantined &&
+    WAREHOUSE_ZONES.includes(activeSourceZone as 'A1' | 'B2' | 'C1');
+
+  const zoneOrder: Record<ShelfLocation['zone'], number> = {
+    A1: 0,
+    B2: 1,
+    C1: 2,
+    KARANTINA: 3,
+  };
+
+  const sortShelvesNormalFirst = (list: ShelfLocation[]) =>
+    [...list].sort((a, b) => {
+      const zDiff = zoneOrder[a.zone] - zoneOrder[b.zone];
+      if (zDiff !== 0) return zDiff;
+      const qDiff = Number(isQuarantineShelf(a)) - Number(isQuarantineShelf(b));
+      if (qDiff !== 0) return qDiff;
+      return a.code.localeCompare(b.code);
+    });
+
+  // Liste 1: Aynı Ambar İçi Raf Transferi
+  const sameWarehouseTransferShelves = (() => {
+    if (!selectedProduct || !activeBatch) return [];
+    const candidates = activeShelves.filter(
+      (s) => s.zone === activeSourceZone && s.code !== activeBatch.shelfLocation
+    );
+    if (isActiveBatchQuarantined) {
+      return sortShelvesNormalFirst(candidates.filter((s) => isQuarantineShelf(s)));
+    }
+    return sortShelvesNormalFirst(candidates);
+  })();
+
+  // Liste 2: Ambarlar Arası Transfer
+  // Karantinadaki ürünler yalnızca karantina bölümlerine gidebilir;
+  // A1, B2, C1 ambarlarının karantina bölümlerindeki ürünler yalnızca A1, B2, C1 karantina bölümleri arasında taşınabilir.
+  const crossWarehouseTransferShelves = (() => {
+    if (!selectedProduct || !activeBatch) return [];
+    const candidates = activeShelves.filter(
+      (s) => s.zone !== activeSourceZone && s.code !== activeBatch.shelfLocation
+    );
+    if (isActiveBatchQuarantined) {
+      return sortShelvesNormalFirst(
+        candidates.filter((s) => {
+          if (!isQuarantineShelf(s)) return false;
+          if (isSourceAbcQuarantine) {
+            return WAREHOUSE_ZONES.includes(s.zone as 'A1' | 'B2' | 'C1');
+          }
+          return true;
+        })
+      );
+    }
+    return sortShelvesNormalFirst(candidates);
+  })();
+
+  const crossWarehouseFilterZones = Array.from(
+    new Set(crossWarehouseTransferShelves.map((s) => s.zone))
+  ).sort((a, b) => zoneOrder[a] - zoneOrder[b]);
+
+  const filteredCrossWarehouseShelves =
+    targetWarehouseFilter === 'ALL'
+      ? crossWarehouseTransferShelves
+      : crossWarehouseTransferShelves.filter((s) => s.zone === targetWarehouseFilter);
+
+  const entryFilterZones = Array.from(
+    new Set(activeShelves.map((s) => s.zone))
+  ).sort((a, b) => zoneOrder[a] - zoneOrder[b]);
+
+  // Genel kullanılabilir raflar (Mal Kabul için tüm ambar ve raflar özgürce seçilebilir; Transfer için Liste 1 + Liste 2)
   const availableShelves = (() => {
     if (!selectedProduct) return activeShelves;
     if (mode === 'TRANSFER') {
-      if (isActiveBatchQuarantined) {
-        const quarantineShelves = activeShelves.filter(
-          (s) => s.zone === 'KARANTINA' || s.code.toUpperCase().includes('KARANTINA')
-        );
-        const otherQuarantineShelves = quarantineShelves.filter(
-          (s) => s.code !== activeBatch?.shelfLocation
-        );
-        return otherQuarantineShelves.length > 0 ? otherQuarantineShelves : quarantineShelves;
-      }
-      return activeShelves.filter(
-        (s) => s.zone === selectedProduct.zone || s.zone === 'KARANTINA'
-      );
+      return [...sameWarehouseTransferShelves, ...crossWarehouseTransferShelves];
     }
-    return activeShelves.filter((s) => s.zone === selectedProduct.zone);
+    const pool =
+      entryWarehouseFilter === 'ALL'
+        ? activeShelves
+        : activeShelves.filter((s) => s.zone === entryWarehouseFilter);
+    return sortShelvesNormalFirst(pool);
   })();
 
-  // Auto-sync targetShelf when product, mode, activeBatch quarantine state or shelves change
+  const selectedTargetShelfObj =
+    activeShelves.find((s) => s.code === targetShelf) || null;
+  const targetZone: ShelfLocation['zone'] = selectedTargetShelfObj
+    ? selectedTargetShelfObj.zone
+    : resolveShelfZone(targetShelf, shelves, activeSourceZone);
+  const isCrossWarehouseTransfer = Boolean(targetShelf) && targetZone !== activeSourceZone;
+
+  // Sabit 20 Koli Raf Kapasitesi & Akıllı Konsolidasyon / Dağıtım Hesaplamaları
+  const selectedShelfOccupied = targetShelf ? getShelfOccupancy(targetShelf, products) : 0;
+  const selectedShelfRemaining = targetShelf
+    ? getShelfRemainingCapacity(targetShelf, products, SHELF_CAPACITY_CARTONS)
+    : 0;
+
+  const targetWarehouseDistributionShelves = (() => {
+    if (!selectedProduct) return [];
+    const targetIsKarantina = isQuarantineShelf(selectedTargetShelfObj || targetShelf);
+
+    if (mode === 'STOK_GİRİŞİ') {
+      const zonePool = activeShelves.filter((s) => s.zone === targetZone);
+      return sortShelvesNormalFirst(
+        zonePool.filter((s) =>
+          targetIsKarantina ? isQuarantineShelf(s) : !isQuarantineShelf(s)
+        )
+      );
+    }
+
+    if (mode === 'TRANSFER') {
+      const zonePool = activeShelves.filter(
+        (s) => s.zone === targetZone && s.code !== activeBatch?.shelfLocation
+      );
+      if (isActiveBatchQuarantined || targetIsKarantina) {
+        return sortShelvesNormalFirst(zonePool.filter((s) => isQuarantineShelf(s)));
+      }
+      return sortShelvesNormalFirst(zonePool.filter((s) => !isQuarantineShelf(s)));
+    }
+
+    return [];
+  })();
+
+  // Aynı ürünün halihazırda bulunduğu ve boşluk (<20 koli) olan raflar (Akıllı Konsolidasyon)
+  const consolidationCandidates = (() => {
+    if (!selectedProduct || (mode !== 'STOK_GİRİŞİ' && mode !== 'TRANSFER')) return [];
+    const pool =
+      mode === 'STOK_GİRİŞİ'
+        ? sortShelvesNormalFirst(activeShelves.filter((s) => !isQuarantineShelf(s)))
+        : targetWarehouseDistributionShelves;
+
+    return findSameProductConsolidationShelves({
+      product: selectedProduct,
+      products,
+      candidateShelves: pool,
+      excludeShelfCode: targetShelf || undefined,
+      capacity: SHELF_CAPACITY_CARTONS,
+    });
+  })();
+
+  const topConsolidationCandidate = consolidationCandidates[0] || null;
+  const isExceedingSelectedShelfCapacity =
+    (mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER') &&
+    Boolean(targetShelf) &&
+    amount > 0 &&
+    amount > selectedShelfRemaining;
+
+  // Dağıtım öneri baloncuğunu form parametreleri değiştiğinde temizle
+  useEffect(() => {
+    setDistributionSuggestion(null);
+  }, [selectedProduct?.id, mode, targetShelf, amount, activeBatch?.lotNumber]);
+
+  // Reset warehouse filter pill if selected zone is no longer in Liste 2
+  useEffect(() => {
+    if (
+      targetWarehouseFilter !== 'ALL' &&
+      !crossWarehouseTransferShelves.some((s) => s.zone === targetWarehouseFilter)
+    ) {
+      setTargetWarehouseFilter('ALL');
+    }
+  }, [activeSourceZone, isActiveBatchQuarantined, shelves, targetWarehouseFilter]);
+
+  // Auto-sync targetShelf when product, mode, activeBatch quarantine state, entry filter or shelves change
   useEffect(() => {
     if (
       availableShelves.length > 0 &&
@@ -263,6 +426,8 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
     activeBatch?.lotNumber,
     activeBatch?.shelfLocation,
     isActiveBatchQuarantined,
+    activeSourceZone,
+    entryWarehouseFilter,
   ]);
 
   const expDate = new Date(activeBatch?.expiryDate || '2027-01-01');
@@ -474,13 +639,77 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
       }
     }
 
-    if (mode === 'TRANSFER' && isActiveBatchQuarantined && !targetShelf.toUpperCase().includes('KARANTINA')) {
-      setValidationError({
-        title: 'Karantina Transfer Kısıtı',
-        message:
-          'Karantinada bulunan partiler yalnızca diğer Karantina raflarına taşınabilir. Diğer depo veya aktif raflara aktarım yapılamaz.',
-      });
-      return;
+    if (mode === 'TRANSFER') {
+      if (!targetShelf) {
+        setValidationError({
+          title: 'Hedef Raf Seçilmedi',
+          message: 'Lütfen Ambar İçi Raf Transferi veya Ambarlar Arası Transfer listelerinden bir hedef raf seçiniz.',
+        });
+        return;
+      }
+
+      if (activeBatch && targetShelf === activeBatch.shelfLocation) {
+        setValidationError({
+          title: 'Aynı Rafa Transfer Yapılamaz',
+          message: `Seçili parti zaten ${activeBatch.shelfLocation} konumundadır. Lütfen farklı bir hedef raf seçiniz.`,
+        });
+        return;
+      }
+
+      if (activeBatch && amount > activeBatch.quantity) {
+        setValidationError({
+          title: 'Yetersiz Parti Stoğu',
+          message: `Seçili partide (${activeBatch.lotNumber}) yalnızca ${activeBatch.quantity} Koli stok bulunmaktadır. ${amount} Koli transfer edilemez.`,
+        });
+        return;
+      }
+
+      const targetIsQuarantine = isQuarantineShelf(selectedTargetShelfObj || targetShelf);
+      if (isActiveBatchQuarantined && !targetIsQuarantine) {
+        setValidationError({
+          title: 'Karantina Transfer Kısıtı',
+          message:
+            'Karantinada bulunan partiler yalnızca Karantina raflarına taşınabilir. Normal depo veya aktif raflara aktarım yapılamaz.',
+        });
+        return;
+      }
+
+      if (
+        isSourceAbcQuarantine &&
+        (!targetIsQuarantine || !WAREHOUSE_ZONES.includes(targetZone as 'A1' | 'B2' | 'C1'))
+      ) {
+        setValidationError({
+          title: 'A/B/C Ambar Karantina Transfer Kısıtı',
+          message:
+            'A1, B2 ve C1 ambarlarının karantina bölümlerinde bulunan ürünler yalnızca A1, B2 ve C1 ambarlarının karantina bölümleri arasında transfer edilebilir.',
+        });
+        return;
+      }
+    }
+
+    // 20 Koli Sabit Raf Kapasitesi Kontrolü ve Akıllı Dağıtım Önerisi (STOK_GİRİŞİ & TRANSFER)
+    if (mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER') {
+      const freeOnTarget = getShelfRemainingCapacity(
+        targetShelf,
+        products,
+        SHELF_CAPACITY_CARTONS
+      );
+      if (amount > freeOnTarget) {
+        const plan = planShelfDistribution({
+          amount: Number(amount),
+          primaryShelfCode: targetShelf,
+          candidateShelves: targetWarehouseDistributionShelves,
+          products,
+          product: selectedProduct,
+          capacity: SHELF_CAPACITY_CARTONS,
+        });
+        setDistributionSuggestion({
+          plan,
+          targetZone,
+          sourceReason: 'OVERFLOW',
+        });
+        return;
+      }
     }
 
     if (mode === 'SAYIM_DÜZELTME' && systemRules.requireCountNote && !note.trim()) {
@@ -538,6 +767,25 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
 
     const executedLotNumber = mode === 'STOK_GİRİŞİ' ? entryLotNumber.trim().toUpperCase() : (activeBatch?.lotNumber || '');
 
+    const transferScopeTag =
+      mode === 'TRANSFER'
+        ? isCrossWarehouseTransfer
+          ? isActiveBatchQuarantined
+            ? `[Karantina Ambar Transferi • ${activeSourceZone} → ${targetZone}]`
+            : `[Ambarlar Arası Transfer • ${activeSourceZone} → ${targetZone}]`
+          : isActiveBatchQuarantined
+          ? `[Karantina Raf Transferi • ${activeSourceZone}]`
+          : `[Ambar İçi Raf Transferi • ${activeSourceZone}]`
+        : '';
+
+    const resolvedNote =
+      mode === 'TRANSFER'
+        ? note.trim()
+          ? `${transferScopeTag} ${note.trim()}`
+          : `${transferScopeTag} ${isOnline ? 'Transfer işlemi tamamlandı.' : 'Çevrimdışı saha kuyruğu kaydı'}`
+        : note.trim() ||
+          (isOnline ? `${meta.title} işlemi tamamlandı.` : 'Çevrimdışı saha kuyruğu kaydı');
+
     const res = onExecuteTransaction({
       type: mode === 'SORGULAMA' ? 'STOK_ÇIKIŞI' : mode,
       lotNumber: executedLotNumber,
@@ -547,9 +795,7 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
         mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER'
           ? targetShelf
           : (activeBatch?.shelfLocation || targetShelf),
-      note:
-        note.trim() ||
-        (isOnline ? `${meta.title} işlemi tamamlandı.` : 'Çevrimdışı saha kuyruğu kaydı'),
+      note: resolvedNote,
       expiryDate: mode === 'STOK_GİRİŞİ' ? entryExpiryDate : activeBatch?.expiryDate,
     });
 
@@ -571,6 +817,91 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
     } else if (res.error) {
       setValidationError({
         title: 'İşlem Gerçekleştirilemedi',
+        message: res.error,
+      });
+    }
+
+    setTimeout(() => {
+      setIsSubmitting(false);
+    }, 600);
+  };
+
+  const handleConfirmDistributionSuggestion = () => {
+    if (!selectedProduct || !distributionSuggestion || isSubmitting) return;
+    const { plan, targetZone: planTargetZone, sourceReason } = distributionSuggestion;
+    if (!plan.canFitAll || plan.steps.length === 0) return;
+
+    const baseLot =
+      mode === 'STOK_GİRİŞİ'
+        ? entryLotNumber.trim().toUpperCase()
+        : activeBatch?.lotNumber || '';
+
+    if (mode === 'STOK_GİRİŞİ' && (!baseLot || !entryExpiryDate)) {
+      setValidationError({
+        title: 'Parti ve SKT Bilgisi Gerekli',
+        message: 'Çoklu raf dağıtımını onaylamadan önce parti (lot) numarası ve SKT alanlarını doldurunuz.',
+      });
+      setDistributionSuggestion(null);
+      return;
+    }
+
+    const sourceShelfCode =
+      mode === 'STOK_GİRİŞİ' ? 'MAL_KABUL' : activeBatch?.shelfLocation || 'DEPO';
+
+    const splitAllocations = buildSplitLotAllocations({
+      baseLotNumber: baseLot,
+      steps: plan.steps,
+      existingBatches: selectedProduct.batches,
+      sourceShelf: sourceShelfCode,
+      expiryDate: mode === 'STOK_GİRİŞİ' ? entryExpiryDate : activeBatch?.expiryDate,
+    });
+
+    const distributionSummary = plan.steps
+      .map((st) => `${st.shelfCode} (+${st.amount} Koli)`)
+      .join(' → ');
+
+    const tag =
+      sourceReason === 'CONSOLIDATION_SPLIT'
+        ? `[Akıllı Konsolidasyon & Dağıtım • ${planTargetZone}]`
+        : `[Çoklu Raf Dağıtımı (20 Koli Kapasite) • ${planTargetZone}]`;
+
+    const resolvedNote = note.trim()
+      ? `${tag} ${note.trim()} (${distributionSummary})`
+      : `${tag} ${distributionSummary}`;
+
+    setIsSubmitting(true);
+    setValidationError(null);
+
+    const res = onExecuteTransaction({
+      type: mode === 'STOK_GİRİŞİ' ? 'STOK_GİRİŞİ' : 'TRANSFER',
+      lotNumber: baseLot,
+      amount: plan.allocatedTotal,
+      sourceShelf: sourceShelfCode,
+      targetShelf: plan.steps.map((st) => st.shelfCode).join(', '),
+      note: resolvedNote,
+      expiryDate: mode === 'STOK_GİRİŞİ' ? entryExpiryDate : activeBatch?.expiryDate,
+      allocations: splitAllocations,
+    });
+
+    if (res.success) {
+      setDistributionSuggestion(null);
+      if (res.isPendingApproval) {
+        setSuccessBanner(
+          `${selectedProduct.name} için ${plan.allocatedTotal} Koli çoklu raf dağıtım talebi (${res.requestId}) Depo Sorumlusuna gönderildi: ${distributionSummary}`
+        );
+      } else {
+        setSuccessBanner(
+          `${selectedProduct.name} için ${plan.allocatedTotal} Koli başarıyla raflara dağıtıldı: ${distributionSummary}`
+        );
+      }
+      setNote('');
+      if (mode === 'STOK_GİRİŞİ') {
+        setEntryLotNumber('');
+        setEntryExpiryDate('');
+      }
+    } else if (res.error) {
+      setValidationError({
+        title: 'Çoklu Raf Dağıtımı Gerçekleştirilemedi',
         message: res.error,
       });
     }
@@ -912,7 +1243,7 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                             className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-semibold cursor-pointer shrink-0"
                           >
                             <ArrowLeftRight className="w-3.5 h-3.5" />
-                            <span>Raf Transferi</span>
+                            <span>Raf / Ambar Transferi</span>
                           </button>
                           {(currentRole === 'Depo Sorumlusu' || currentRole === 'Admin') && (
                             <button
@@ -1039,7 +1370,15 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                               type="button"
                               onClick={() => {
                                 setValidationError(null);
-                                setTargetShelf('KARANTINA-01');
+                                const zoneQuarantine = activeShelves.find(
+                                  (s) => s.zone === activeSourceZone && isQuarantineShelf(s)
+                                );
+                                const fallbackQuarantine = activeShelves.find((s) =>
+                                  isQuarantineShelf(s)
+                                );
+                                setTargetShelf(
+                                  zoneQuarantine?.code || fallbackQuarantine?.code || 'KARANTINA-01'
+                                );
                                 setNote('SKT süresi yaklaştığı için Karantina alanına alındı.');
                                 onSwitchMode('TRANSFER');
                               }}
@@ -1109,7 +1448,7 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                    <div className={mode === 'TRANSFER' ? 'space-y-4' : 'grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4'}>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                           {mode === 'SAYIM_DÜZELTME'
@@ -1196,61 +1535,647 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                               <strong className="text-slate-800 font-mono">
                                 {activeBatch.quantity} {selectedProduct.unit}
                               </strong>{' '}
-                              (Kalan SKT: {diffDays} gün)
+                              (Kalan SKT: {diffDays} gün • Mevcut Ambar:{' '}
+                              <strong className="text-slate-800 font-mono">{activeSourceZone}</strong>)
                             </span>
                           )
                         )}
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          {mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER'
-                            ? 'Hedef Raf Konumu *'
-                            : 'İşlem Noktası'}
-                        </label>
-                        {mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER' ? (
-                          <>
-                            <select
-                              value={targetShelf}
-                              onChange={(e) => setTargetShelf(e.target.value)}
-                              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-base sm:text-sm text-slate-900 font-mono focus:outline-none focus:border-teal-600 focus:bg-white"
-                            >
-                              {availableShelves.length === 0 ? (
-                                <option value="">
-                                  {mode === 'TRANSFER' && isActiveBatchQuarantined
-                                    ? 'Tanımlı başka karantina rafı yok'
-                                    : selectedProduct
-                                    ? `${selectedProduct.zone} bölgesinde tanımlı raf yok`
-                                    : 'Önce Admin Panelinden Raf Ekleyin'}
-                                </option>
-                              ) : (
-                                availableShelves.map((s) => (
-                                  <option key={s.id} value={s.code}>
-                                    {s.code} ({s.label})
-                                  </option>
-                                ))
-                              )}
-                            </select>
-                            {mode === 'TRANSFER' && isActiveBatchQuarantined && (
-                              <span className="text-[11px] text-rose-700 font-medium mt-1.5 block">
-                                Karantinadaki ürünler yalnızca Karantina rafları arasında taşınabilir; diğer depo ve raflara aktarım kapalıdır.
+                      {mode === 'TRANSFER' ? (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="block text-xs font-semibold text-slate-700">
+                              Hedef Transfer Konumu Seçimi (2 Liste) *
+                            </label>
+                            <span className="text-[11px] font-mono text-slate-500">
+                              Kaynak: <strong className="text-slate-800">{activeBatch?.shelfLocation || '-'}</strong> ({activeSourceZone})
+                            </span>
+                          </div>
+
+                          {isActiveBatchQuarantined && (
+                            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                              <span>
+                                {isSourceAbcQuarantine ? (
+                                  <>
+                                    <strong>Karantina İzolasyon Kuralı (A / B / C):</strong>{' '}
+                                    <strong>{activeSourceZone}</strong> ambarının karantina bölümündeki bu parti yalnızca{' '}
+                                    <strong>A1, B2 ve C1</strong> ambarlarının karantina bölümleri arasında transfer edilebilir. Normal raflara aktarım kapalıdır.
+                                  </>
+                                ) : (
+                                  <>
+                                    <strong>Karantina İzolasyon Kuralı:</strong> Karantinada bulunan bu parti yalnızca Karantina bölümleri arasında taşınabilir; aktif depo raflarına aktarım kapalıdır.
+                                  </>
+                                )}
                               </span>
-                            )}
-                          </>
-                        ) : (
-                          <input
-                            type="text"
-                            disabled
-                            value={
-                              mode === 'STOK_ÇIKIŞI'
-                                ? 'SEVKİYAT ÇIKIŞ RAMPASI'
-                                : activeBatch?.shelfLocation || ''
-                            }
-                            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-base sm:text-sm text-slate-600 font-mono"
-                          />
-                        )}
-                      </div>
+                            </div>
+                          )}
+
+                          {/* 2 Farklı Transfer Listesi: 1) Ambar İçi Raf Transferi, 2) Ambarlar Arası Transfer */}
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {/* LİSTE 1: AMBAR İÇİ RAF TRANSFERİ */}
+                            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 flex flex-col gap-2.5">
+                              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="w-5 h-5 rounded-md bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-bold flex items-center justify-center shrink-0">
+                                      1
+                                    </span>
+                                    <h4 className="text-xs font-bold text-slate-900 truncate">
+                                      {isActiveBatchQuarantined
+                                        ? 'Ambar İçi Karantina Rafları'
+                                        : 'Ambar İçi Raf Transferi'}
+                                    </h4>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                                    {WAREHOUSE_ZONE_LABELS[activeSourceZone]}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 shrink-0">
+                                  {sameWarehouseTransferShelves.length} Raf
+                                </span>
+                              </div>
+
+                              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                {sameWarehouseTransferShelves.length === 0 ? (
+                                  <div className="p-3 rounded-lg bg-white border border-dashed border-slate-200 text-[11px] text-slate-500 text-center leading-relaxed">
+                                    {isActiveBatchQuarantined
+                                      ? `${activeSourceZone} ambarında başka karantina rafı bulunmuyor. Sağdaki listeden diğer ambarların karantina bölümlerini seçebilirsiniz.`
+                                      : `${activeSourceZone} ambarında taşınabilecek başka aktif raf bulunmuyor.`}
+                                  </div>
+                                ) : (
+                                  sameWarehouseTransferShelves.map((s) => {
+                                    const isSelected = targetShelf === s.code;
+                                    const shelfIsKarantina = isQuarantineShelf(s);
+                                    const occ = getShelfOccupancy(s.code, products);
+                                    const rem = Math.max(0, SHELF_CAPACITY_CARTONS - occ);
+                                    const hasSameProd = selectedProduct.batches.some(
+                                      (b) => b.shelfLocation === s.code && b.quantity > 0
+                                    );
+                                    return (
+                                      <button
+                                        key={s.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setTargetShelf(s.code);
+                                          setValidationError(null);
+                                        }}
+                                        className={`w-full text-left p-2.5 rounded-lg border transition-all cursor-pointer flex items-start justify-between gap-2 ${
+                                          isSelected
+                                            ? shelfIsKarantina
+                                              ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-400/60 shadow-2xs'
+                                              : 'bg-indigo-50 border-indigo-600 ring-1 ring-indigo-500/40 shadow-2xs'
+                                            : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        <div className="min-w-0 space-y-0.5">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="font-mono text-xs font-bold text-slate-900">
+                                              {s.code}
+                                            </span>
+                                            <span
+                                              className={`text-[10px] font-mono font-bold px-1.5 py-0.2 rounded border ${
+                                                rem === 0
+                                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                  : rem <= 5
+                                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                              }`}
+                                            >
+                                              {occ}/{SHELF_CAPACITY_CARTONS} Koli
+                                            </span>
+                                            {hasSameProd && rem > 0 && (
+                                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                                                Aynı Ürün Var
+                                              </span>
+                                            )}
+                                            {shelfIsKarantina && (
+                                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                                                Karantina
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className="text-[11px] text-slate-600 line-clamp-2 leading-snug">
+                                            {s.label}
+                                          </p>
+                                        </div>
+                                        {isSelected && (
+                                          <CheckCircle2
+                                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                              shelfIsKarantina ? 'text-amber-600' : 'text-indigo-600'
+                                            }`}
+                                          />
+                                        )}
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
+
+                            {/* LİSTE 2: AMBARLAR ARASI TRANSFER */}
+                            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 flex flex-col gap-2.5">
+                              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="w-5 h-5 rounded-md bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-bold flex items-center justify-center shrink-0">
+                                      2
+                                    </span>
+                                    <h4 className="text-xs font-bold text-slate-900 truncate">
+                                      {isActiveBatchQuarantined
+                                        ? 'Ambarlar Arası Karantina Transferi'
+                                        : 'Ambarlar Arası Transfer'}
+                                    </h4>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                                    {isSourceAbcQuarantine
+                                      ? 'Yalnızca A1, B2 ve C1 karantina bölümleri'
+                                      : isActiveBatchQuarantined
+                                      ? 'Diğer ambarların karantina bölümleri'
+                                      : 'Farklı ambarlara (A1, B2, C1, Karantina) taşı'}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200 shrink-0">
+                                  {crossWarehouseTransferShelves.length} Raf
+                                </span>
+                              </div>
+
+                              {/* Hedef Ambar Filtresi */}
+                              {crossWarehouseFilterZones.length > 1 && (
+                                <div className="flex flex-wrap gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setTargetWarehouseFilter('ALL')}
+                                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                      targetWarehouseFilter === 'ALL'
+                                        ? 'bg-teal-700 text-white border-teal-700'
+                                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    Tümü
+                                  </button>
+                                  {crossWarehouseFilterZones.map((z) => (
+                                    <button
+                                      key={z}
+                                      type="button"
+                                      onClick={() => setTargetWarehouseFilter(z)}
+                                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                                        targetWarehouseFilter === z
+                                          ? 'bg-teal-700 text-white border-teal-700'
+                                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      {z}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                {filteredCrossWarehouseShelves.length === 0 ? (
+                                  <div className="p-3 rounded-lg bg-white border border-dashed border-slate-200 text-[11px] text-slate-500 text-center leading-relaxed">
+                                    {isActiveBatchQuarantined
+                                      ? 'Diğer ambarlarda tanımlı aktif karantina bölümü bulunamadı.'
+                                      : 'Diğer ambarlarda tanımlı aktif raf bulunamadı.'}
+                                  </div>
+                                ) : (
+                                  filteredCrossWarehouseShelves.map((s) => {
+                                    const isSelected = targetShelf === s.code;
+                                    const shelfIsKarantina = isQuarantineShelf(s);
+                                    const occ = getShelfOccupancy(s.code, products);
+                                    const rem = Math.max(0, SHELF_CAPACITY_CARTONS - occ);
+                                    const hasSameProd = selectedProduct.batches.some(
+                                      (b) => b.shelfLocation === s.code && b.quantity > 0
+                                    );
+                                    return (
+                                      <button
+                                        key={s.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setTargetShelf(s.code);
+                                          setValidationError(null);
+                                        }}
+                                        className={`w-full text-left p-2.5 rounded-lg border transition-all cursor-pointer flex items-start justify-between gap-2 ${
+                                          isSelected
+                                            ? shelfIsKarantina
+                                              ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-400/60 shadow-2xs'
+                                              : 'bg-teal-50 border-teal-600 ring-1 ring-teal-500/40 shadow-2xs'
+                                            : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        <div className="min-w-0 space-y-0.5">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                              {s.zone}
+                                            </span>
+                                            <span className="font-mono text-xs font-bold text-slate-900">
+                                              {s.code}
+                                            </span>
+                                            <span
+                                              className={`text-[10px] font-mono font-bold px-1.5 py-0.2 rounded border ${
+                                                rem === 0
+                                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                  : rem <= 5
+                                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                              }`}
+                                            >
+                                              {occ}/{SHELF_CAPACITY_CARTONS} Koli
+                                            </span>
+                                            {hasSameProd && rem > 0 && (
+                                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                                                Aynı Ürün Var
+                                              </span>
+                                            )}
+                                            {shelfIsKarantina && (
+                                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                                                Karantina
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className="text-[11px] text-slate-600 line-clamp-2 leading-snug">
+                                            {s.label}
+                                          </p>
+                                        </div>
+                                        {isSelected && (
+                                          <CheckCircle2
+                                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                              shelfIsKarantina ? 'text-amber-600' : 'text-teal-600'
+                                            }`}
+                                          />
+                                        )}
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Seçili Transfer Rota Özeti */}
+                          {targetShelf && activeBatch && (
+                            <div className="p-3 rounded-xl bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                                <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200">
+                                  {activeBatch.shelfLocation} ({activeSourceZone})
+                                </span>
+                                <ArrowLeftRight className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                                <span className="px-2 py-0.5 rounded bg-teal-900/70 border border-teal-500/40 text-teal-200 font-bold">
+                                  {targetShelf} ({targetZone})
+                                </span>
+                              </div>
+                              <span
+                                className={`self-start sm:self-auto text-[11px] font-bold px-2.5 py-0.5 rounded-full border shrink-0 ${
+                                  isCrossWarehouseTransfer
+                                    ? 'bg-teal-500/20 text-teal-200 border-teal-400/40'
+                                    : 'bg-indigo-500/20 text-indigo-200 border-indigo-400/40'
+                                }`}
+                              >
+                                {isCrossWarehouseTransfer
+                                  ? isActiveBatchQuarantined
+                                    ? 'Ambarlar Arası Karantina Transferi'
+                                    : 'Ambarlar Arası Transfer'
+                                  : isActiveBatchQuarantined
+                                  ? 'Ambar İçi Karantina Transferi'
+                                  : 'Ambar İçi Raf Transferi'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            {mode === 'STOK_GİRİŞİ'
+                              ? 'Hedef Raf Konumu *'
+                              : 'İşlem Noktası'}
+                          </label>
+                          {mode === 'STOK_GİRİŞİ' ? (
+                            <div className="space-y-2">
+                              {/* Özgür Ambar Seçim Filtresi */}
+                              {entryFilterZones.length > 1 && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEntryWarehouseFilter('ALL')}
+                                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                      entryWarehouseFilter === 'ALL'
+                                        ? 'bg-teal-700 text-white border-teal-700'
+                                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    Tüm Ambarlar
+                                  </button>
+                                  {entryFilterZones.map((z) => (
+                                    <button
+                                      key={z}
+                                      type="button"
+                                      onClick={() => setEntryWarehouseFilter(z)}
+                                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                                        entryWarehouseFilter === z
+                                          ? 'bg-teal-700 text-white border-teal-700'
+                                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      {z}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              <select
+                                value={targetShelf}
+                                onChange={(e) => setTargetShelf(e.target.value)}
+                                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-base sm:text-sm text-slate-900 font-mono focus:outline-none focus:border-teal-600 focus:bg-white"
+                              >
+                                {availableShelves.length === 0 ? (
+                                  <option value="">
+                                    Tanımlı aktif raf yok — Önce Admin Panelinden Raf Ekleyin
+                                  </option>
+                                ) : (
+                                  availableShelves.map((s) => {
+                                    const occ = getShelfOccupancy(s.code, products);
+                                    const rem = Math.max(0, SHELF_CAPACITY_CARTONS - occ);
+                                    return (
+                                      <option key={s.id} value={s.code}>
+                                        [{s.zone}] {s.code} — {occ}/{SHELF_CAPACITY_CARTONS} Koli ({rem} boş) • {s.label}
+                                      </option>
+                                    );
+                                  })
+                                )}
+                              </select>
+
+                              {targetShelf && (
+                                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <span className="font-semibold text-slate-600">
+                                      Raf Doluluğu ({targetShelf})
+                                    </span>
+                                    <span
+                                      className={`font-mono font-bold ${
+                                        isExceedingSelectedShelfCapacity
+                                          ? 'text-amber-700'
+                                          : selectedShelfRemaining === 0
+                                          ? 'text-rose-700'
+                                          : 'text-emerald-700'
+                                      }`}
+                                    >
+                                      {selectedShelfOccupied}/{SHELF_CAPACITY_CARTONS} Koli • {selectedShelfRemaining} boş
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full transition-all ${
+                                        selectedShelfRemaining === 0
+                                          ? 'bg-rose-500'
+                                          : isExceedingSelectedShelfCapacity
+                                          ? 'bg-amber-500'
+                                          : 'bg-teal-600'
+                                      }`}
+                                      style={{
+                                        width: `${Math.min(
+                                          100,
+                                          Math.round((selectedShelfOccupied / SHELF_CAPACITY_CARTONS) * 100)
+                                        )}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  {isExceedingSelectedShelfCapacity && (
+                                    <p className="text-[11px] text-amber-800 font-medium">
+                                      Girilen {amount} koli bu rafın kalan {selectedShelfRemaining} koli kapasitesini aşıyor. Kaydettiğinizde ambar içi sonraki raflara dağıtım önerisi açılacaktır.
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <input
+                              type="text"
+                              disabled
+                              value={
+                                mode === 'STOK_ÇIKIŞI'
+                                  ? 'SEVKİYAT ÇIKIŞ RAMPASI'
+                                  : activeBatch?.shelfLocation || ''
+                              }
+                              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-base sm:text-sm text-slate-600 font-mono"
+                            />
+                          )}
+                        </div>
+                      )}
                     </div>
+
+                    {/* Akıllı Konsolidasyon Öneri Baloncuğu: Aynı ürün başka rafta varsa ve boşluk varsa */}
+                    {(mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER') &&
+                      topConsolidationCandidate &&
+                      !distributionSuggestion && (
+                        <div className="relative p-3.5 sm:p-4 rounded-2xl bg-teal-50/90 border-2 border-teal-200 shadow-xs space-y-2.5">
+                          <div className="flex items-start gap-2.5">
+                            <div className="p-2 rounded-xl bg-teal-600 text-white shrink-0 shadow-2xs">
+                              <Sparkles className="w-4 h-4" />
+                            </div>
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-teal-800 bg-white px-2 py-0.5 rounded-full border border-teal-200">
+                                  Akıllı Konsolidasyon Önerisi
+                                </span>
+                                <span className="text-[11px] font-mono font-bold text-teal-900">
+                                  {topConsolidationCandidate.shelf.code} ({topConsolidationCandidate.totalOccupied}/{SHELF_CAPACITY_CARTONS} Koli)
+                                </span>
+                              </div>
+                              <p className="text-xs text-teal-950 leading-relaxed">
+                                Bu üründen{' '}
+                                <strong className="font-mono text-teal-900">
+                                  {topConsolidationCandidate.shelf.code}
+                                </strong>{' '}
+                                rafında halihazırda{' '}
+                                <strong>{topConsolidationCandidate.productCartonsOnShelf} Koli</strong>{' '}
+                                bulunuyor ve rafta{' '}
+                                <strong>{topConsolidationCandidate.remainingCapacity} Koli</strong> boşluk var.
+                                Aynı ürünü tek rafta toplamak ister misiniz?
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pl-0 sm:pl-11">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTargetShelf(topConsolidationCandidate.shelf.code);
+                                setValidationError(null);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition-colors cursor-pointer shadow-2xs"
+                            >
+                              {topConsolidationCandidate.shelf.code} Rafına Yönlendir
+                            </button>
+
+                            {amount > topConsolidationCandidate.remainingCapacity && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const pool =
+                                    mode === 'STOK_GİRİŞİ'
+                                      ? sortShelvesNormalFirst(
+                                          activeShelves.filter(
+                                            (s) =>
+                                              s.zone === topConsolidationCandidate.shelf.zone &&
+                                              !isQuarantineShelf(s)
+                                          )
+                                        )
+                                      : targetWarehouseDistributionShelves;
+                                  const plan = planShelfDistribution({
+                                    amount: Number(amount),
+                                    primaryShelfCode: topConsolidationCandidate.shelf.code,
+                                    candidateShelves: pool,
+                                    products,
+                                    product: selectedProduct,
+                                    prioritizeConsolidationFirst: true,
+                                    capacity: SHELF_CAPACITY_CARTONS,
+                                  });
+                                  setTargetShelf(topConsolidationCandidate.shelf.code);
+                                  setDistributionSuggestion({
+                                    plan,
+                                    targetZone: topConsolidationCandidate.shelf.zone,
+                                    sourceReason: 'CONSOLIDATION_SPLIT',
+                                  });
+                                  setValidationError(null);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-white hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-semibold transition-colors cursor-pointer"
+                              >
+                                Önce Buraya (+{topConsolidationCandidate.remainingCapacity}), Kalanı Sonraki Rafa Dağıt
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Kapasite Aşımı (20 Koli) — Akıllı Çoklu Raf Dağıtım Öneri Baloncuğu (Suggestion Bubble) */}
+                    {distributionSuggestion && (
+                      <div className="relative p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-amber-50 via-white to-indigo-50/60 border-2 border-amber-300 shadow-md space-y-3.5">
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="flex items-start gap-2.5">
+                            <div className="p-2 rounded-xl bg-amber-500 text-white shrink-0 shadow-xs">
+                              <Layers className="w-4 h-4" />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-300">
+                                  Raf Kapasitesi Öneri Baloncuğu • Maks {SHELF_CAPACITY_CARTONS} Koli/Raf
+                                </span>
+                                <span className="text-[11px] font-mono font-bold text-slate-700">
+                                  {WAREHOUSE_ZONE_LABELS[distributionSuggestion.targetZone]}
+                                </span>
+                              </div>
+                              <h4 className="text-sm font-bold text-slate-900">
+                                {distributionSuggestion.plan.canFitAll
+                                  ? `${distributionSuggestion.plan.requestedAmount} Koli ürün ${distributionSuggestion.plan.steps.length} rafa otomatik dağıtılabilir`
+                                  : `Ambar kapasitesi yetersiz (${distributionSuggestion.plan.allocatedTotal}/${distributionSuggestion.plan.requestedAmount} Koli sığıyor)`}
+                              </h4>
+                              <p className="text-xs text-slate-600 leading-relaxed">
+                                {distributionSuggestion.plan.canFitAll
+                                  ? `Seçili rafın kalan kapasitesi (${selectedShelfRemaining} Koli) aşıldığı için ambar içindeki sıradaki uygun raflara dağıtım planı hazırlandı. Onayladığınızda ürünler aşağıdaki raflara yerleştirilecektir.`
+                                  : `${distributionSuggestion.targetZone} ambarındaki tüm uygun raflarda toplam ${distributionSuggestion.plan.allocatedTotal} Koli boşluk bulunuyor. ${distributionSuggestion.plan.overflowRemaining} Koli açıkta kalıyor; miktarı azaltabilir veya farklı bir ambar seçebilirsiniz.`}
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setDistributionSuggestion(null)}
+                            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                            title="Öneriyi kapat"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {/* Dağıtım Planı Adımları */}
+                        {distributionSuggestion.plan.steps.length > 0 && (
+                          <div className="space-y-1.5">
+                            {distributionSuggestion.plan.steps.map((step, idx) => (
+                              <div
+                                key={`${step.shelfCode}-${idx}`}
+                                className="p-2.5 rounded-xl bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <span className="w-5 h-5 rounded-md bg-slate-900 text-white font-mono text-[11px] font-bold flex items-center justify-center shrink-0">
+                                    {idx + 1}
+                                  </span>
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {step.shelfCode}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                      step.reason === 'CONSOLIDATION'
+                                        ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                        : step.reason === 'SELECTED'
+                                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                                    }`}
+                                  >
+                                    {step.reason === 'CONSOLIDATION'
+                                      ? 'Aynı Ürün Mevcut'
+                                      : step.reason === 'SELECTED'
+                                      ? 'Seçili Raf'
+                                      : 'Sonraki Boş Raf'}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2 font-mono shrink-0">
+                                  <span className="text-[11px] text-slate-500">
+                                    {step.currentOccupied}/{SHELF_CAPACITY_CARTONS} →{' '}
+                                    <strong className="text-slate-800">
+                                      {step.newOccupied}/{SHELF_CAPACITY_CARTONS}
+                                    </strong>
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                                    +{step.amount} Koli
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setDistributionSuggestion(null)}
+                            className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold cursor-pointer"
+                          >
+                            Vazgeç
+                          </button>
+
+                          {distributionSuggestion.plan.canFitAll ? (
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={handleConfirmDistributionSuggestion}
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-sm cursor-pointer disabled:opacity-50 flex items-center gap-1.5 active:scale-95 transition-all"
+                            >
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>
+                                {isWorkerApprovalMode
+                                  ? 'Öneriyi Onayla ve Dağıtım Talebi Gönder'
+                                  : 'Öneriyi Onayla ve Raflara Yerleştir'}
+                              </span>
+                            </button>
+                          ) : (
+                            distributionSuggestion.plan.allocatedTotal > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAmount(distributionSuggestion.plan.allocatedTotal);
+                                  setDistributionSuggestion(null);
+                                }}
+                                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm cursor-pointer"
+                              >
+                                Miktarı Sığan {distributionSuggestion.plan.allocatedTotal} Koliye Ayarla
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">

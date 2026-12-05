@@ -34,6 +34,8 @@ import {
   getTotalStockInCartons,
   getProductDisposalDays,
   cartonsToUnits,
+  SHELF_CAPACITY_CARTONS,
+  getShelfOccupancy,
 } from '../data/mockData';
 import { uploadProductImage } from '../lib/supabase';
 
@@ -128,11 +130,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [editError, setEditError] = useState<string | null>(null);
 
   const activeShelves = shelves.filter((s) => s.isActive);
-  const zoneShelves = activeShelves.filter((s) => s.zone === newZone);
+  const selectableEntryShelves = [...activeShelves].sort((a, b) => {
+    const aKar = a.zone === 'KARANTINA' || a.code.toUpperCase().includes('KARANTINA') ? 1 : 0;
+    const bKar = b.zone === 'KARANTINA' || b.code.toUpperCase().includes('KARANTINA') ? 1 : 0;
+    if (aKar !== bKar) return aKar - bKar;
+    return a.code.localeCompare(b.code);
+  });
 
   useEffect(() => {
-    setInitialShelf(zoneShelves[0]?.code || '');
-  }, [newZone, shelves]);
+    if (!selectableEntryShelves.some((s) => s.code === initialShelf)) {
+      setInitialShelf(selectableEntryShelves[0]?.code || '');
+    }
+  }, [shelves]);
 
   const handleImageSelect = (file: File | null) => {
     if (!file) {
@@ -340,21 +349,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
 
     const createdBatches: Batch[] = [];
+    let resolvedProductZone: Product['zone'] = 'A1';
     if (initialLot.trim() && initialExpiry && initialQty > 0) {
-      const selectedShelf = zoneShelves.some((s) => s.code === initialShelf)
-        ? initialShelf
-        : zoneShelves[0]?.code || '';
-      if (!selectedShelf) {
-        showNotice(`${newZone} ambar bölgesi için tanımlı aktif raf bulunamadı.`);
+      const selectedShelfObj =
+        selectableEntryShelves.find((s) => s.code === initialShelf) ||
+        selectableEntryShelves[0];
+      if (!selectedShelfObj) {
+        showNotice('Tanımlı aktif raf bulunamadı. Önce Raf Yönetimi sekmesinden raf ekleyiniz.');
         return;
       }
+      resolvedProductZone = selectedShelfObj.zone;
       createdBatches.push({
         batchId: `b-${Date.now()}`,
         lotNumber: initialLot.trim().toUpperCase(),
         expiryDate: initialExpiry,
         quantity: Number(initialQty),
-        shelfLocation: selectedShelf,
-        isQuarantine: selectedShelf.includes('KARANTINA'),
+        shelfLocation: selectedShelfObj.code,
+        isQuarantine:
+          selectedShelfObj.zone === 'KARANTINA' ||
+          selectedShelfObj.code.toUpperCase().includes('KARANTINA'),
       });
     }
 
@@ -378,7 +391,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       unitsPerCarton: Number(newUnitsPerCarton) > 0 ? Number(newUnitsPerCarton) : 24,
       category: newCategory,
       minCriticalStock: Number(newMinStock) >= 0 ? Number(newMinStock) : 5,
-      zone: newZone,
+      zone: resolvedProductZone,
       storageCondition: newStorage,
       imageUrl: finalImageUrl,
       batches: createdBatches,
@@ -565,9 +578,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-slate-900">Yeni Ürün Kartı Tanımla</h3>
-                <p className="text-xs text-slate-500">
-                  Kataloğa ve barkod okuyucuya yeni ürün ekleyin
-                </p>
               </div>
             </div>
 
@@ -747,34 +757,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Kategori</label>
-                  <select
-                    value={newCategory}
-                    onChange={(e) => setNewCategory(e.target.value as Product['category'])}
-                    className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
-                  >
-                    <option value="Vitamin & Mineral">Vitamin &amp; Mineral</option>
-                    <option value="Omega & Yağ Asitleri">Omega &amp; Yağ Asitleri</option>
-                    <option value="Pastil & Bitkisel">Pastil &amp; Bitkisel</option>
-                    <option value="Bağışıklık">Bağışıklık</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Ambar Bölgesi
-                  </label>
-                  <select
-                    value={newZone}
-                    onChange={(e) => setNewZone(e.target.value as Product['zone'])}
-                    className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
-                  >
-                    <option value="A1">A1 (Ana Raf)</option>
-                    <option value="B2">B2 (Serin Depo)</option>
-                    <option value="C1">C1 (Pastil Alanı)</option>
-                  </select>
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Kategori</label>
+                <select
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value as Product['category'])}
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
+                >
+                  <option value="Vitamin & Mineral">Vitamin &amp; Mineral</option>
+                  <option value="Omega & Yağ Asitleri">Omega &amp; Yağ Asitleri</option>
+                  <option value="Pastil & Bitkisel">Pastil &amp; Bitkisel</option>
+                  <option value="Bağışıklık">Bağışıklık</option>
+                </select>
               </div>
 
               <div className="pt-2 border-t border-slate-200 space-y-3">
@@ -808,19 +802,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Başlangıç Rafı
+                      Başlangıç Ambar / Rafı
                     </label>
                     <select
                       value={initialShelf}
                       onChange={(e) => setInitialShelf(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono text-slate-900"
                     >
-                      {zoneShelves.length === 0 ? (
-                        <option value="">{newZone} bölgesinde tanımlı raf yok</option>
+                      {selectableEntryShelves.length === 0 ? (
+                        <option value="">Tanımlı aktif raf yok</option>
                       ) : (
-                        zoneShelves.map((s) => (
+                        selectableEntryShelves.map((s) => (
                           <option key={s.id} value={s.code}>
-                            {s.code}
+                            [{s.zone}] {s.code}
                           </option>
                         ))
                       )}
@@ -861,9 +855,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <h3 className="text-base font-bold text-slate-900">
                   Kayıtlı Ürün Kartları &amp; Kritik Stok Eşikleri
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Ürün kartlarını düzenleyebilir, fotoğraf/barkod/tür güncelleyebilir veya katalogdan kaldırabilirsiniz
-                </p>
               </div>
               <span className="text-xs font-mono font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md">
                 {products.length} Ürün
@@ -979,9 +970,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-slate-900">Yeni Raf / Konum Tanımla</h3>
-                <p className="text-xs text-slate-500">
-                  Mal kabul ve transfer ekranlarında seçilebilir raf adresi ekleyin
-                </p>
               </div>
             </div>
 
@@ -1061,9 +1049,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <h3 className="text-base font-bold text-slate-900">
                   Tanımlı Ambar ve Raf Konumları
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Aktif raflar stok girişi ve raf transferi formlarında listelenir
-                </p>
               </div>
               <span className="text-xs font-mono font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md">
                 {shelves.length} Konum
@@ -1076,18 +1061,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Veritabanında henüz tanımlı raf konumu bulunmuyor. Soldaki formu kullanarak ilk raf adresinizi ekleyebilirsiniz.
                 </div>
               ) : (
-                shelves.map((sh) => (
+                shelves.map((sh) => {
+                  const occupied = getShelfOccupancy(sh.code, products);
+                  const remaining = Math.max(0, SHELF_CAPACITY_CARTONS - occupied);
+                  return (
                   <div
                     key={sh.id}
                     className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                   >
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs font-bold text-indigo-800 bg-indigo-50 px-2.5 py-0.5 rounded border border-indigo-200">
                           {sh.code}
                         </span>
                         <span className="text-xs font-semibold text-slate-600">
                           Bölge: {sh.zone}
+                        </span>
+                        <span
+                          className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                            remaining === 0
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : remaining <= 5
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-teal-50 text-teal-800 border-teal-200'
+                          }`}
+                        >
+                          {occupied}/{SHELF_CAPACITY_CARTONS} Koli ({remaining} boş)
                         </span>
                         <span
                           className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
@@ -1123,7 +1122,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -1144,9 +1144,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <h3 className="text-base font-bold text-slate-900">
                     Ambar İş Kuralları &amp; Parametreler
                   </h3>
-                  <p className="text-xs text-slate-500">
-                    Operasyon formlarında uygulanan canlı denetim limitleri
-                  </p>
                 </div>
               </div>
 
@@ -1262,9 +1259,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <h3 className="text-base font-bold text-slate-900">
                   Depo Personeli &amp; Rol Yetki Atamaları
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Kullanıcıların sistemdeki erişim seviyelerini (Çalışan, Sorumlu, Admin) yönetin
-                </p>
               </div>
               <span className="text-xs font-mono font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md">
                 {users.length} Personel
@@ -1760,8 +1754,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              {/* Kategori, Ambar Bölgesi, Saklama Koşulu */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Kategori ve Saklama Koşulu */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Kategori</label>
                   <select
@@ -1773,21 +1767,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <option value="Omega & Yağ Asitleri">Omega &amp; Yağ Asitleri</option>
                     <option value="Pastil & Bitkisel">Pastil &amp; Bitkisel</option>
                     <option value="Bağışıklık">Bağışıklık</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Ambar Bölgesi
-                  </label>
-                  <select
-                    value={editZone}
-                    onChange={(e) => setEditZone(e.target.value as Product['zone'])}
-                    className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
-                  >
-                    <option value="A1">A1 (Ana Raf)</option>
-                    <option value="B2">B2 (Serin Depo)</option>
-                    <option value="C1">C1 (Pastil Alanı)</option>
-                    <option value="KARANTINA">KARANTİNA</option>
                   </select>
                 </div>
                 <div>

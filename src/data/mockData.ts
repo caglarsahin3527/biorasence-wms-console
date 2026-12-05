@@ -175,6 +175,7 @@ export interface OperationAllocation {
   lotNumber: string;
   amount: number;
   sourceShelf: string;
+  targetShelf?: string;
   expiryDate?: string;
 }
 
@@ -302,6 +303,296 @@ export interface ShelfLocation {
   isActive: boolean;
 }
 
+export const WAREHOUSE_ZONES: Array<'A1' | 'B2' | 'C1'> = ['A1', 'B2', 'C1'];
+
+/** Her rafın sabit maksimum kapasitesi (KOLİ cinsinden) */
+export const SHELF_CAPACITY_CARTONS = 20;
+
+export const WAREHOUSE_ZONE_LABELS: Record<ShelfLocation['zone'], string> = {
+  A1: 'A1 Ambarı (Ana Depo)',
+  B2: 'B2 Ambarı (Serin Depo)',
+  C1: 'C1 Ambarı (Pastil & Bitkisel)',
+  KARANTINA: 'Merkez Karantina',
+};
+
+/** Belirtilen raftaki toplam mevcut koli doluluğunu tüm ürünler üzerinden hesaplar. */
+export function getShelfOccupancy(shelfCode: string, products: Product[]): number {
+  if (!shelfCode) return 0;
+  let total = 0;
+  for (const prod of products) {
+    for (const batch of prod.batches) {
+      if (batch.shelfLocation === shelfCode && batch.quantity > 0) {
+        total += batch.quantity;
+      }
+    }
+  }
+  return total;
+}
+
+/** Belirtilen raftaki kalan boş koli kapasitesini hesaplar. */
+export function getShelfRemainingCapacity(
+  shelfCode: string,
+  products: Product[],
+  capacity: number = SHELF_CAPACITY_CARTONS
+): number {
+  return Math.max(0, capacity - getShelfOccupancy(shelfCode, products));
+}
+
+export interface ConsolidationShelfCandidate {
+  shelf: ShelfLocation;
+  productCartonsOnShelf: number;
+  totalOccupied: number;
+  remainingCapacity: number;
+}
+
+/**
+ * Seçili ürünün halihazırda bulunduğu ve boş kapasitesi (< 20 koli) olan rafları bulur.
+ * Akıllı konsolidasyon önerisi için kullanılır.
+ */
+export function findSameProductConsolidationShelves(params: {
+  product: Product;
+  products: Product[];
+  candidateShelves: ShelfLocation[];
+  excludeShelfCode?: string;
+  capacity?: number;
+}): ConsolidationShelfCandidate[] {
+  const {
+    product,
+    products,
+    candidateShelves,
+    excludeShelfCode,
+    capacity = SHELF_CAPACITY_CARTONS,
+  } = params;
+
+  const productQtyByShelf = new Map<string, number>();
+  for (const b of product.batches) {
+    if (b.quantity > 0) {
+      productQtyByShelf.set(
+        b.shelfLocation,
+        (productQtyByShelf.get(b.shelfLocation) || 0) + b.quantity
+      );
+    }
+  }
+
+  const results: ConsolidationShelfCandidate[] = [];
+  for (const shelf of candidateShelves) {
+    if (excludeShelfCode && shelf.code === excludeShelfCode) continue;
+    const productCartonsOnShelf = productQtyByShelf.get(shelf.code) || 0;
+    if (productCartonsOnShelf <= 0) continue;
+
+    const totalOccupied = getShelfOccupancy(shelf.code, products);
+    const remainingCapacity = Math.max(0, capacity - totalOccupied);
+    if (remainingCapacity <= 0) continue;
+
+    results.push({
+      shelf,
+      productCartonsOnShelf,
+      totalOccupied,
+      remainingCapacity,
+    });
+  }
+
+  return results.sort((a, b) => {
+    if (b.productCartonsOnShelf !== a.productCartonsOnShelf) {
+      return b.productCartonsOnShelf - a.productCartonsOnShelf;
+    }
+    return b.remainingCapacity - a.remainingCapacity;
+  });
+}
+
+export interface ShelfPlacementStep {
+  shelfCode: string;
+  shelfLabel: string;
+  zone: ShelfLocation['zone'];
+  amount: number;
+  currentOccupied: number;
+  newOccupied: number;
+  reason: 'SELECTED' | 'CONSOLIDATION' | 'NEXT_SHELF';
+}
+
+export interface ShelfDistributionPlan {
+  canFitAll: boolean;
+  requestedAmount: number;
+  allocatedTotal: number;
+  overflowRemaining: number;
+  steps: ShelfPlacementStep[];
+}
+
+/**
+ * Bir rafın 20 koli kapasitesini aşan giriş/transfer işlemlerinde aynı ambar içindeki
+ * uygun sonraki raflara (önce seçili raf, sonra aynı ürünün bulunduğu boşluklu raflar,
+ * ardından ambar içindeki sıradaki boş raflar) otomatik dağıtım planı oluşturur.
+ */
+export function planShelfDistribution(params: {
+  amount: number;
+  primaryShelfCode: string;
+  candidateShelves: ShelfLocation[];
+  products: Product[];
+  product: Product;
+  prioritizeConsolidationFirst?: boolean;
+  capacity?: number;
+}): ShelfDistributionPlan {
+  const {
+    amount,
+    primaryShelfCode,
+    candidateShelves,
+    products,
+    product,
+    prioritizeConsolidationFirst = false,
+    capacity = SHELF_CAPACITY_CARTONS,
+  } = params;
+
+  const productShelfCodes = new Set(
+    product.batches.filter((b) => b.quantity > 0).map((b) => b.shelfLocation)
+  );
+
+  const primaryShelf = candidateShelves.find((s) => s.code === primaryShelfCode) || null;
+  const otherShelves = candidateShelves.filter((s) => s.code !== primaryShelfCode);
+
+  const sameProductOtherShelves = otherShelves.filter((s) => productShelfCodes.has(s.code));
+  const regularOtherShelves = otherShelves.filter((s) => !productShelfCodes.has(s.code));
+
+  const orderedCandidates: Array<{
+    shelf: ShelfLocation;
+    reason: ShelfPlacementStep['reason'];
+  }> = [];
+
+  if (prioritizeConsolidationFirst) {
+    for (const s of sameProductOtherShelves) {
+      orderedCandidates.push({ shelf: s, reason: 'CONSOLIDATION' });
+    }
+    if (primaryShelf) {
+      orderedCandidates.push({ shelf: primaryShelf, reason: 'SELECTED' });
+    }
+    for (const s of regularOtherShelves) {
+      orderedCandidates.push({ shelf: s, reason: 'NEXT_SHELF' });
+    }
+  } else {
+    if (primaryShelf) {
+      orderedCandidates.push({ shelf: primaryShelf, reason: 'SELECTED' });
+    }
+    for (const s of sameProductOtherShelves) {
+      orderedCandidates.push({ shelf: s, reason: 'CONSOLIDATION' });
+    }
+    for (const s of regularOtherShelves) {
+      orderedCandidates.push({ shelf: s, reason: 'NEXT_SHELF' });
+    }
+  }
+
+  let remaining = Math.max(0, amount);
+  const steps: ShelfPlacementStep[] = [];
+
+  for (const candidate of orderedCandidates) {
+    if (remaining <= 0) break;
+    const currentOccupied = getShelfOccupancy(candidate.shelf.code, products);
+    const freeSpace = Math.max(0, capacity - currentOccupied);
+    if (freeSpace <= 0) continue;
+
+    const take = Math.min(freeSpace, remaining);
+    steps.push({
+      shelfCode: candidate.shelf.code,
+      shelfLabel: candidate.shelf.label,
+      zone: candidate.shelf.zone,
+      amount: take,
+      currentOccupied,
+      newOccupied: currentOccupied + take,
+      reason: candidate.reason,
+    });
+    remaining -= take;
+  }
+
+  const allocatedTotal = steps.reduce((sum, st) => sum + st.amount, 0);
+  return {
+    canFitAll: remaining === 0 && allocatedTotal === amount && amount > 0,
+    requestedAmount: amount,
+    allocatedTotal,
+    overflowRemaining: remaining,
+    steps,
+  };
+}
+
+/**
+ * Çoklu rafa bölünmüş yerleştirme planını Supabase'in UNIQUE(product_id, lot_number)
+ * kısıtıyla çakışmayacak şekilde benzersiz parti (lot) tahsislerine dönüştürür.
+ */
+export function buildSplitLotAllocations(params: {
+  baseLotNumber: string;
+  steps: ShelfPlacementStep[];
+  existingBatches: Batch[];
+  sourceShelf: string;
+  expiryDate?: string;
+}): OperationAllocation[] {
+  const { baseLotNumber, steps, existingBatches, sourceShelf, expiryDate } = params;
+  const cleanBase = baseLotNumber.trim().toUpperCase();
+  const usedLots = new Set<string>();
+
+  return steps.map((step, index) => {
+    // Eğer bu rafta zaten aynı baseLot varsa üzerine eklenebilir (STOK_GİRİŞİ için)
+    const exactMatchOnSameShelf = existingBatches.find(
+      (b) => b.lotNumber === cleanBase && b.shelfLocation === step.shelfCode
+    );
+    const baseExistsElsewhere = existingBatches.some(
+      (b) => b.lotNumber === cleanBase && b.shelfLocation !== step.shelfCode && b.quantity > 0
+    );
+
+    let candidateLot = cleanBase;
+    if (index === 0 && !usedLots.has(cleanBase) && (exactMatchOnSameShelf || !baseExistsElsewhere)) {
+      candidateLot = cleanBase;
+    } else {
+      let suffix = index + 1;
+      candidateLot = `${cleanBase}-R${suffix}`;
+      while (
+        usedLots.has(candidateLot) ||
+        existingBatches.some(
+          (b) => b.lotNumber === candidateLot && b.shelfLocation !== step.shelfCode && b.quantity > 0
+        )
+      ) {
+        suffix += 1;
+        candidateLot = `${cleanBase}-R${suffix}`;
+      }
+    }
+
+    usedLots.add(candidateLot);
+    return {
+      lotNumber: candidateLot,
+      amount: step.amount,
+      sourceShelf,
+      targetShelf: step.shelfCode,
+      expiryDate,
+    };
+  });
+}
+
+export function isQuarantineShelf(
+  shelfOrCode: Pick<ShelfLocation, 'code' | 'zone'> | string | null | undefined
+): boolean {
+  if (!shelfOrCode) return false;
+  if (typeof shelfOrCode === 'string') {
+    return shelfOrCode.toUpperCase().includes('KARANTINA');
+  }
+  return (
+    shelfOrCode.zone === 'KARANTINA' ||
+    shelfOrCode.code.toUpperCase().includes('KARANTINA')
+  );
+}
+
+export function resolveShelfZone(
+  shelfCode: string | null | undefined,
+  shelves: ShelfLocation[],
+  fallbackZone: ShelfLocation['zone'] = 'A1'
+): ShelfLocation['zone'] {
+  if (!shelfCode) return fallbackZone;
+  const matched = shelves.find((s) => s.code === shelfCode);
+  if (matched) return matched.zone;
+
+  const upper = shelfCode.toUpperCase();
+  if (upper.includes('-A1-') || upper.endsWith('-A1') || upper.startsWith('RAF-A1')) return 'A1';
+  if (upper.includes('-B2-') || upper.endsWith('-B2') || upper.startsWith('RAF-B2')) return 'B2';
+  if (upper.includes('-C1-') || upper.endsWith('-C1') || upper.startsWith('RAF-C1')) return 'C1';
+  if (upper.includes('KARANTINA')) return 'KARANTINA';
+  return fallbackZone;
+}
+
 export interface WarehouseUser {
   id: string;
   name: string;
@@ -337,6 +628,37 @@ export const INITIAL_SYSTEM_RULES: SystemRules = DEFAULT_SYSTEM_RULES;
  * Veritabanında hiç raf tanımı bulunmadığında (ilk kurulumda) A1, B2, C1 ve KARANTINA
  * bölgeleri için standart raf adreslerini otomatik oluşturmak üzere kullanılır.
  */
+/**
+ * A1, B2 ve C1 ambarlarına ait karantina bölümleri.
+ * Mevcut veritabanında eksikse otomatik olarak eklenir.
+ */
+export const WAREHOUSE_QUARANTINE_SHELVES: ShelfLocation[] = [
+  {
+    id: 'sh-a1-kar-01',
+    code: 'KARANTINA-A1-01',
+    zone: 'A1',
+    label: 'A1 Ambarı • Karantina Bölümü (İzolasyon & Kontrol)',
+    temperatureRule: 'Oda Sıcaklığı İzolasyon (<25°C)',
+    isActive: true,
+  },
+  {
+    id: 'sh-b2-kar-01',
+    code: 'KARANTINA-B2-01',
+    zone: 'B2',
+    label: 'B2 Ambarı • Karantina Bölümü (Serin İzolasyon)',
+    temperatureRule: 'Serin Depo İzolasyon (15-22°C)',
+    isActive: true,
+  },
+  {
+    id: 'sh-c1-kar-01',
+    code: 'KARANTINA-C1-01',
+    zone: 'C1',
+    label: 'C1 Ambarı • Karantina Bölümü (Kuru İzolasyon)',
+    temperatureRule: 'Kuru Depo İzolasyon (<25°C, <%60 Nem)',
+    isActive: true,
+  },
+];
+
 export const DEFAULT_SHELVES: ShelfLocation[] = [
   // A1 - Ana Raf (Oda Sıcaklığı)
   {
@@ -421,7 +743,9 @@ export const DEFAULT_SHELVES: ShelfLocation[] = [
     temperatureRule: 'Kuru Depo (<25°C, <%60 Nem)',
     isActive: true,
   },
-  // KARANTINA - İzolasyon & Kontrol
+  // Ambar Bazlı Karantina Bölümleri (A1, B2, C1)
+  ...WAREHOUSE_QUARANTINE_SHELVES,
+  // KARANTINA - Merkez İzolasyon & Kontrol
   {
     id: 'sh-kar-01',
     code: 'KARANTINA-01',

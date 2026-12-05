@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ArrowLeft,
   ArrowDownLeft,
@@ -39,6 +39,8 @@ interface ApprovalRequestsPanelProps {
   ) => { success: boolean; error?: string };
   onRefresh?: () => Promise<void> | void;
   onBackHome: () => void;
+  focusedRequestId?: string | null;
+  onClearFocusedRequest?: () => void;
 }
 
 const TYPE_META = {
@@ -53,7 +55,7 @@ const TYPE_META = {
     badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   },
   TRANSFER: {
-    label: 'Raf Transferi',
+    label: 'Raf / Ambar Transferi',
     icon: ArrowLeftRight,
     badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   },
@@ -88,17 +90,49 @@ export const ApprovalRequestsPanel: React.FC<ApprovalRequestsPanelProps> = ({
   onRejectRequest,
   onRefresh,
   onBackHome,
+  focusedRequestId,
+  onClearFocusedRequest,
 }) => {
   const canReview = currentRole === 'Depo Sorumlusu' || currentRole === 'Admin';
   const [filter, setFilter] = useState<'BEKLEMEDE' | 'ONAYLANDI' | 'REDDEDİLDİ' | 'TÜMÜ'>(
     'BEKLEMEDE'
   );
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  // Bildirim kutusundan belirli bir talebe tıklandığında ilgili sekmeye geç ve kartı vurgula
+  useEffect(() => {
+    if (!focusedRequestId) return;
+    const targetReq = requests.find((r) => r.id === focusedRequestId);
+    if (targetReq) {
+      setFilter(targetReq.status === 'BEKLEMEDE' ? 'BEKLEMEDE' : 'TÜMÜ');
+    } else {
+      setFilter('BEKLEMEDE');
+    }
+    setHighlightedId(focusedRequestId);
+
+    const scrollTimer = window.setTimeout(() => {
+      const el = document.getElementById(`approval-req-${focusedRequestId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 80);
+
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedId(null);
+      onClearFocusedRequest?.();
+    }, 3200);
+
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusedRequestId]);
 
   // Depo Çalışanı yalnızca kendi gönderdiği talepleri takip eder; Sorumlu & Admin tüm talepleri görür.
   const visibleRequests = canReview
@@ -364,8 +398,11 @@ export const ApprovalRequestsPanel: React.FC<ApprovalRequestsPanelProps> = ({
             return (
               <div
                 key={req.id}
-                className={`bg-white rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 ${
-                  req.status === 'BEKLEMEDE'
+                id={`approval-req-${req.id}`}
+                className={`bg-white rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 transition-all duration-300 ${
+                  highlightedId === req.id
+                    ? 'border-teal-500 ring-2 ring-teal-400/70 shadow-md'
+                    : req.status === 'BEKLEMEDE'
                     ? isLockingProduct
                       ? 'border-rose-300 ring-1 ring-rose-100'
                       : 'border-amber-300 ring-1 ring-amber-100'

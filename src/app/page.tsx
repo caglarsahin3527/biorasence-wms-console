@@ -16,8 +16,6 @@ import {
   Settings,
   MapPin,
   CheckCircle2,
-  ShieldCheck,
-  User,
   Home,
   PackagePlus,
   BellRing,
@@ -43,6 +41,12 @@ import {
   QuarantineBatchItem,
   DEFAULT_SYSTEM_RULES,
   DEFAULT_SHELVES,
+  WAREHOUSE_QUARANTINE_SHELVES,
+  WAREHOUSE_ZONES,
+  SHELF_CAPACITY_CARTONS,
+  isQuarantineShelf,
+  resolveShelfZone,
+  getShelfRemainingCapacity,
   isProductCriticalStock,
   getTotalStockInCartons,
   getProductDisposalDays,
@@ -120,7 +124,7 @@ const SCREEN_TITLES: Record<ScreenState, string> = {
   HOME: 'Biorasence WMS • Mobil Depo ve Stok Takip Sistemi',
   SORGULAMA: 'Barkod & Stok Konum Sorgulama • Biorasence WMS',
   STOK_GİRİŞİ: 'Stok Girişi (Mal Kabul) • Biorasence WMS',
-  STOK_ÇIKIŞI: 'Stok Çıkışı (FEFO Sevkiyat) • Biorasence WMS',
+  STOK_ÇIKIŞI: 'Stok Çıkışı • Biorasence WMS',
   TRANSFER: 'Depo & Raf Transferi • Biorasence WMS',
   SAYIM_DÜZELTME: 'Sayım & Stok Düzeltme • Biorasence WMS',
   APPROVALS: 'Onay Bekleyen Talepler • Biorasence WMS',
@@ -167,6 +171,7 @@ export default function WmsDashboard() {
 
   const [activeScreen, setActiveScreen] = useState<ScreenState>('HOME');
   const [isInventoryModalOpen, setIsInventoryModalOpen] = useState<boolean>(false);
+  const [focusedRequestId, setFocusedRequestId] = useState<string | null>(null);
 
   // Sayfalar ve modlar arası tarayıcı geçmişi (Browser History / Geri ve İleri Tuşları) senkronizasyonu
   const navigateToScreen = (targetScreen: ScreenState, replace: boolean = false) => {
@@ -399,6 +404,34 @@ export default function WmsDashboard() {
               console.warn('Varsayilan raflar otomatik tanimlanirken hata:', seedCatchErr);
               resolvedShelves = DEFAULT_SHELVES;
             }
+          } else {
+            // Mevcut veritabanında A1, B2 veya C1 ambar karantina bölümü yoksa otomatik ekle
+            const missingZoneQuarantines = WAREHOUSE_QUARANTINE_SHELVES.filter(
+              (qs) =>
+                !resolvedShelves.some(
+                  (existing) =>
+                    existing.zone === qs.zone && isQuarantineShelf(existing)
+                )
+            );
+            if (missingZoneQuarantines.length > 0) {
+              try {
+                const sb = getSupabaseClient('Admin');
+                await sb.from('shelf_locations').upsert(
+                  missingZoneQuarantines.map((s) => ({
+                    id: s.id,
+                    code: s.code,
+                    zone: s.zone,
+                    label: s.label,
+                    temperature_rule: s.temperatureRule,
+                    is_active: s.isActive,
+                  })),
+                  { onConflict: 'id', ignoreDuplicates: true }
+                );
+              } catch (qErr) {
+                console.warn('Ambar karantina raflari eklenirken hata:', qErr);
+              }
+              resolvedShelves = [...resolvedShelves, ...missingZoneQuarantines];
+            }
           }
 
           setUsers(remote.users);
@@ -458,8 +491,18 @@ export default function WmsDashboard() {
         }
         if (savedTransactions) setTransactions(JSON.parse(savedTransactions));
         if (savedShelves) {
-          const parsedS = JSON.parse(savedShelves);
-          setShelves(parsedS.length > 0 ? parsedS : DEFAULT_SHELVES);
+          const parsedS: ShelfLocation[] = JSON.parse(savedShelves);
+          if (parsedS.length > 0) {
+            const missingZoneQuarantines = WAREHOUSE_QUARANTINE_SHELVES.filter(
+              (qs) =>
+                !parsedS.some(
+                  (existing) => existing.zone === qs.zone && isQuarantineShelf(existing)
+                )
+            );
+            setShelves([...parsedS, ...missingZoneQuarantines]);
+          } else {
+            setShelves(DEFAULT_SHELVES);
+          }
         } else {
           setShelves(DEFAULT_SHELVES);
         }
@@ -495,18 +538,47 @@ export default function WmsDashboard() {
 
     syncRequests();
 
-    const intervalId = window.setInterval(syncRequests, 10000);
+    const intervalId = window.setInterval(syncRequests, 5000);
     const handleFocus = () => {
       syncRequests();
     };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === 'careup_operation_requests_v4' && event.newValue) {
+        try {
+          const parsed: OperationRequest[] = JSON.parse(event.newValue);
+          if (!isCancelled) {
+            setOperationRequests(parsed);
+          }
+        } catch {}
+      }
+    };
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('storage', handleStorage);
 
     return () => {
       isCancelled = true;
       window.clearInterval(intervalId);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('storage', handleStorage);
     };
   }, [currentUser?.id, currentRole, isOnline, activeScreen]);
+
+  const handleRefreshNotifications = async () => {
+    if (!currentUser || !isOnline) return;
+    const latest = await fetchOperationRequests(currentRole);
+    if (latest !== null) {
+      persistOperationRequests(latest);
+    }
+  };
+
+  const handleNotificationClick = (requestId?: string) => {
+    if (requestId) {
+      setFocusedRequestId(requestId);
+    } else {
+      setFocusedRequestId(null);
+    }
+    navigateToScreen('APPROVALS');
+  };
 
   const handleLogout = async () => {
     setCurrentUser(null);
@@ -639,6 +711,7 @@ export default function WmsDashboard() {
         lotNumber: string;
         amount: number;
         sourceShelf: string;
+        targetShelf?: string;
         expiryDate?: string;
       }>;
     },
@@ -659,6 +732,18 @@ export default function WmsDashboard() {
       Array.isArray(params.allocations) &&
       params.allocations.length > 0;
 
+    const isMultiShelfEntry =
+      params.type === 'STOK_GİRİŞİ' &&
+      Array.isArray(params.allocations) &&
+      params.allocations.length > 0;
+
+    const isMultiShelfTransfer =
+      params.type === 'TRANSFER' &&
+      Array.isArray(params.allocations) &&
+      params.allocations.length > 0;
+
+    const affectedLotsSet = new Set<string>();
+
     const updatedProducts = products.map((prod) => {
       if (prod.id !== targetProduct.id) return prod;
 
@@ -666,6 +751,7 @@ export default function WmsDashboard() {
 
       if (isMultiBatchExit && params.allocations) {
         for (const alloc of params.allocations) {
+          affectedLotsSet.add(alloc.lotNumber);
           const idx = updatedBatches.findIndex((b) => b.lotNumber === alloc.lotNumber);
           if (idx >= 0) {
             updatedBatches[idx] = {
@@ -677,16 +763,116 @@ export default function WmsDashboard() {
         return { ...prod, batches: updatedBatches };
       }
 
+      if (isMultiShelfEntry && params.allocations) {
+        params.allocations.forEach((alloc, idx) => {
+          const destShelf = alloc.targetShelf || params.targetShelf;
+          const existingIdx = updatedBatches.findIndex((b) => b.lotNumber === alloc.lotNumber);
+          affectedLotsSet.add(alloc.lotNumber);
+
+          if (existingIdx >= 0 && updatedBatches[existingIdx].shelfLocation === destShelf) {
+            updatedBatches[existingIdx] = {
+              ...updatedBatches[existingIdx],
+              quantity: updatedBatches[existingIdx].quantity + alloc.amount,
+              isQuarantine: isQuarantineShelf(destShelf),
+            };
+          } else {
+            updatedBatches.push({
+              batchId: `b-${Date.now()}-${idx + 1}`,
+              lotNumber: alloc.lotNumber,
+              expiryDate: alloc.expiryDate || params.expiryDate || '2027-12-31',
+              quantity: alloc.amount,
+              shelfLocation: destShelf,
+              isQuarantine: isQuarantineShelf(destShelf),
+            });
+          }
+        });
+        return { ...prod, batches: updatedBatches };
+      }
+
+      if (isMultiShelfTransfer && params.allocations) {
+        const sourceIdx = updatedBatches.findIndex((b) => b.lotNumber === params.lotNumber);
+        const sourceBatch = sourceIdx >= 0 ? updatedBatches[sourceIdx] : null;
+        const totalMoved = params.allocations.reduce((sum, a) => sum + a.amount, 0);
+        const remainingOnSource = sourceBatch ? Math.max(0, sourceBatch.quantity - totalMoved) : 0;
+
+        affectedLotsSet.add(params.lotNumber);
+
+        if (sourceIdx >= 0 && sourceBatch) {
+          if (remainingOnSource > 0) {
+            updatedBatches[sourceIdx] = {
+              ...sourceBatch,
+              quantity: remainingOnSource,
+            };
+          } else {
+            // Tüm parti taşınıyorsa ilk hedef rafa kaynak kaydı geçir
+            const firstAlloc = params.allocations[0];
+            const firstDest = firstAlloc.targetShelf || params.targetShelf;
+            updatedBatches[sourceIdx] = {
+              ...sourceBatch,
+              quantity: firstAlloc.amount,
+              shelfLocation: firstDest,
+              isQuarantine: isQuarantineShelf(firstDest),
+            };
+          }
+        }
+
+        params.allocations.forEach((alloc, idx) => {
+          if (remainingOnSource === 0 && idx === 0 && sourceIdx >= 0) {
+            return; // İlk hedef zaten kaynak batch üzerine taşındı
+          }
+          const destShelf = alloc.targetShelf || params.targetShelf;
+          let targetLot = alloc.lotNumber;
+          // Kaynak lot hala rafta duruyorsa çakışmayı önle
+          if (
+            remainingOnSource > 0 &&
+            targetLot === params.lotNumber
+          ) {
+            targetLot = `${params.lotNumber}-T${idx + 1}`;
+          }
+          affectedLotsSet.add(targetLot);
+
+          const existingDestIdx = updatedBatches.findIndex(
+            (b) => b.lotNumber === targetLot && b.shelfLocation === destShelf
+          );
+          if (existingDestIdx >= 0) {
+            updatedBatches[existingDestIdx] = {
+              ...updatedBatches[existingDestIdx],
+              quantity: updatedBatches[existingDestIdx].quantity + alloc.amount,
+              isQuarantine: isQuarantineShelf(destShelf),
+            };
+          } else {
+            updatedBatches.push({
+              batchId: `b-${Date.now()}-${idx + 1}`,
+              lotNumber: targetLot,
+              expiryDate: alloc.expiryDate || sourceBatch?.expiryDate || params.expiryDate || '2027-12-31',
+              quantity: alloc.amount,
+              shelfLocation: destShelf,
+              isQuarantine: isQuarantineShelf(destShelf),
+            });
+          }
+        });
+
+        return { ...prod, batches: updatedBatches };
+      }
+
       const existingBatchIndex = updatedBatches.findIndex(
         (b) => b.lotNumber === params.lotNumber
       );
+      affectedLotsSet.add(params.lotNumber);
 
       if (params.type === 'STOK_GİRİŞİ') {
-        if (existingBatchIndex >= 0) {
+        if (existingBatchIndex >= 0 && updatedBatches[existingBatchIndex].shelfLocation === params.targetShelf) {
           updatedBatches[existingBatchIndex] = {
             ...updatedBatches[existingBatchIndex],
             quantity: updatedBatches[existingBatchIndex].quantity + params.amount,
             shelfLocation: params.targetShelf,
+          };
+        } else if (existingBatchIndex >= 0) {
+          updatedBatches[existingBatchIndex] = {
+            ...updatedBatches[existingBatchIndex],
+            quantity: updatedBatches[existingBatchIndex].quantity + params.amount,
+            shelfLocation: params.targetShelf,
+            isQuarantine: isQuarantineShelf(params.targetShelf),
           };
         } else {
           updatedBatches.push({
@@ -695,7 +881,7 @@ export default function WmsDashboard() {
             expiryDate: params.expiryDate || '2027-12-31',
             quantity: params.amount,
             shelfLocation: params.targetShelf,
-            isQuarantine: params.targetShelf.toUpperCase().includes('KARANTINA'),
+            isQuarantine: isQuarantineShelf(params.targetShelf),
           });
         }
       } else if (params.type === 'STOK_ÇIKIŞI') {
@@ -708,11 +894,35 @@ export default function WmsDashboard() {
         }
       } else if (params.type === 'TRANSFER') {
         if (existingBatchIndex >= 0) {
-          updatedBatches[existingBatchIndex] = {
-            ...updatedBatches[existingBatchIndex],
-            shelfLocation: params.targetShelf,
-            isQuarantine: params.targetShelf.toUpperCase().includes('KARANTINA'),
-          };
+          const srcBatch = updatedBatches[existingBatchIndex];
+          if (params.amount > 0 && params.amount < srcBatch.quantity) {
+            // Kısmi raf/ambar transferi: kalanı kaynak rafta bırak, taşınanı yeni partiye aç
+            updatedBatches[existingBatchIndex] = {
+              ...srcBatch,
+              quantity: srcBatch.quantity - params.amount,
+            };
+            let splitLot = `${srcBatch.lotNumber}-T1`;
+            let suffix = 1;
+            while (updatedBatches.some((b) => b.lotNumber === splitLot)) {
+              suffix += 1;
+              splitLot = `${srcBatch.lotNumber}-T${suffix}`;
+            }
+            affectedLotsSet.add(splitLot);
+            updatedBatches.push({
+              batchId: `b-${Date.now()}`,
+              lotNumber: splitLot,
+              expiryDate: srcBatch.expiryDate,
+              quantity: params.amount,
+              shelfLocation: params.targetShelf,
+              isQuarantine: isQuarantineShelf(params.targetShelf),
+            });
+          } else {
+            updatedBatches[existingBatchIndex] = {
+              ...srcBatch,
+              shelfLocation: params.targetShelf,
+              isQuarantine: isQuarantineShelf(params.targetShelf),
+            };
+          }
         }
       } else if (params.type === 'SAYIM_DÜZELTME') {
         if (existingBatchIndex >= 0) {
@@ -764,6 +974,30 @@ export default function WmsDashboard() {
           note: `${params.note}${splitSummary}`,
         });
       });
+    } else if ((isMultiShelfEntry || isMultiShelfTransfer) && params.allocations) {
+      params.allocations.forEach((alloc, idx) => {
+        createdTransactions.push({
+          id: `TRX-${Math.floor(10000 + Math.random() * 90000)}-${idx + 1}`,
+          timestamp,
+          type: params.type,
+          productSku: targetProduct.sku,
+          productName: targetProduct.name,
+          lotNumber: alloc.lotNumber,
+          amount: alloc.amount,
+          unit: targetProduct.unit,
+          sourceShelf: alloc.sourceShelf,
+          targetShelf: alloc.targetShelf || params.targetShelf,
+          userRole: executorRole,
+          performedById: actorId,
+          performedByName: actorName,
+          performedByCode: actorCode,
+          requestedById: requesterInfo?.id,
+          requestedByName: requesterInfo?.name,
+          requestedByCode: requesterInfo?.code,
+          requestedByRole: requesterInfo?.role,
+          note: params.note,
+        });
+      });
     } else {
       createdTransactions.push({
         id: `TRX-${Math.floor(10000 + Math.random() * 90000)}`,
@@ -801,10 +1035,7 @@ export default function WmsDashboard() {
       const sb = getSupabaseClient(executorRole, currentUser?.id);
       const targetProd = updatedProducts.find((p) => p.id === targetProduct.id);
 
-      const affectedLotNumbers =
-        isMultiBatchExit && params.allocations
-          ? params.allocations.map((a) => a.lotNumber)
-          : [params.lotNumber];
+      const affectedLotNumbers = Array.from(affectedLotsSet);
 
       for (const lotNum of affectedLotNumbers) {
         const targetBatch = targetProd?.batches.find((b) => b.lotNumber === lotNum);
@@ -848,6 +1079,7 @@ export default function WmsDashboard() {
       lotNumber: string;
       amount: number;
       sourceShelf: string;
+      targetShelf?: string;
       expiryDate?: string;
     }>;
   }): { success: boolean; error?: string; isPendingApproval?: boolean; requestId?: string } => {
@@ -861,20 +1093,80 @@ export default function WmsDashboard() {
       };
     }
 
-    // Karantina İzolasyon Kuralı: Karantinada bulunan partiler normal transfer ekranından
-    // diğer depo/aktif raflara aktarılamaz; yalnızca Karantina rafları arasında taşınabilir.
+    // Sabit 20 Koli Raf Kapasitesi Koruması (STOK_GİRİŞİ ve TRANSFER için)
+    if (params.type === 'STOK_GİRİŞİ' || params.type === 'TRANSFER') {
+      const targetPlacements =
+        Array.isArray(params.allocations) && params.allocations.length > 0
+          ? params.allocations.map((a) => ({
+              shelf: a.targetShelf || params.targetShelf,
+              amount: a.amount,
+            }))
+          : [{ shelf: params.targetShelf, amount: params.amount }];
+
+      const plannedPerShelf = new Map<string, number>();
+      for (const p of targetPlacements) {
+        plannedPerShelf.set(p.shelf, (plannedPerShelf.get(p.shelf) || 0) + p.amount);
+      }
+      for (const [shelfCode, addedQty] of Array.from(plannedPerShelf.entries())) {
+        const freeCap = getShelfRemainingCapacity(shelfCode, products, SHELF_CAPACITY_CARTONS);
+        if (addedQty > freeCap) {
+          return {
+            success: false,
+            error: `Raf Kapasitesi Aşıldı: ${shelfCode} rafında yalnızca ${freeCap} Koli boşluk bulunuyor (Maksimum ${SHELF_CAPACITY_CARTONS} Koli/Raf). Talep edilen ${addedQty} Koli doğrudan yerleştirilemez.`,
+          };
+        }
+      }
+    }
+
+    // Karantina İzolasyon Kuralı:
+    // - Karantinada bulunan partiler yalnızca Karantina raflarına taşınabilir.
+    // - A1, B2, C1 ambarlarındaki karantina bölümlerinde bulunan ürünler yalnızca A1, B2, C1 karantina bölümleri arasında transfer edilebilir.
     if (params.type === 'TRANSFER') {
       const targetBatch = selectedProduct.batches.find((b) => b.lotNumber === params.lotNumber);
-      const isSourceQuarantine =
-        Boolean(targetBatch?.isQuarantine) ||
-        (targetBatch?.shelfLocation || params.sourceShelf).toUpperCase().includes('KARANTINA');
-      const isTargetQuarantine = params.targetShelf.toUpperCase().includes('KARANTINA');
-      if (isSourceQuarantine && !isTargetQuarantine) {
-        return {
-          success: false,
-          error:
-            'Karantina Kısıtı: Karantinada bulunan ürünler yalnızca Karantina rafları arasında taşınabilir. Diğer depo veya raflara aktarım kapalıdır.',
-        };
+      const sourceShelfCode = targetBatch?.shelfLocation || params.sourceShelf;
+      const transferTargets =
+        Array.isArray(params.allocations) && params.allocations.length > 0
+          ? params.allocations.map((a) => a.targetShelf || params.targetShelf)
+          : [params.targetShelf];
+
+      for (const destCode of transferTargets) {
+        if (destCode === sourceShelfCode) {
+          return {
+            success: false,
+            error: `Aynı Rafa Transfer Engeli: Seçili parti zaten ${sourceShelfCode} konumundadır.`,
+          };
+        }
+
+        const sourceZone = resolveShelfZone(sourceShelfCode, shelves, selectedProduct.zone);
+        const targetShelfObj = shelves.find((s) => s.code === destCode);
+        const targetZone = targetShelfObj
+          ? targetShelfObj.zone
+          : resolveShelfZone(destCode, shelves, sourceZone);
+
+        const isSourceQuarantine =
+          Boolean(targetBatch?.isQuarantine) || isQuarantineShelf(sourceShelfCode);
+        const isTargetQuarantine = isQuarantineShelf(targetShelfObj || destCode);
+
+        if (isSourceQuarantine && !isTargetQuarantine) {
+          return {
+            success: false,
+            error:
+              'Karantina Kısıtı: Karantinada bulunan ürünler yalnızca Karantina rafları arasında taşınabilir. Diğer depo veya aktif raflara aktarım kapalıdır.',
+          };
+        }
+
+        const isSourceAbcQuarantine =
+          isSourceQuarantine && WAREHOUSE_ZONES.includes(sourceZone as 'A1' | 'B2' | 'C1');
+        if (
+          isSourceAbcQuarantine &&
+          (!isTargetQuarantine || !WAREHOUSE_ZONES.includes(targetZone as 'A1' | 'B2' | 'C1'))
+        ) {
+          return {
+            success: false,
+            error:
+              'A/B/C Ambar Karantina Kısıtı: A1, B2 ve C1 ambarlarının karantina bölümlerindeki ürünler yalnızca A1, B2 ve C1 ambarlarının karantina bölümleri arasında transfer edilebilir.',
+          };
+        }
       }
     }
 
@@ -1052,13 +1344,71 @@ export default function WmsDashboard() {
           };
         }
       }
-    } else if (req.type === 'TRANSFER') {
-      const b = targetProduct.batches.find((x) => x.lotNumber === req.lotNumber);
-      if (!b) {
-        return {
-          success: false,
-          error: `Transfer edilecek parti (${req.lotNumber}) bulunamadı.`,
-        };
+    } else if (req.type === 'STOK_GİRİŞİ' || req.type === 'TRANSFER') {
+      if (req.type === 'TRANSFER') {
+        const b = targetProduct.batches.find((x) => x.lotNumber === req.lotNumber);
+        if (!b) {
+          return {
+            success: false,
+            error: `Transfer edilecek parti (${req.lotNumber}) bulunamadı.`,
+          };
+        }
+        const sourceZone = resolveShelfZone(b.shelfLocation, shelves, targetProduct.zone);
+        const destCodes =
+          Array.isArray(req.allocations) && req.allocations.length > 0
+            ? req.allocations.map((a) => a.targetShelf || req.targetShelf)
+            : [req.targetShelf];
+
+        for (const destCode of destCodes) {
+          const targetShelfObj = shelves.find((s) => s.code === destCode);
+          const targetZone = targetShelfObj
+            ? targetShelfObj.zone
+            : resolveShelfZone(destCode, shelves, sourceZone);
+          const isSourceQuarantine = Boolean(b.isQuarantine) || isQuarantineShelf(b.shelfLocation);
+          const isTargetQuarantine = isQuarantineShelf(targetShelfObj || destCode);
+
+          if (isSourceQuarantine && !isTargetQuarantine) {
+            return {
+              success: false,
+              error:
+                'Karantina Kısıtı: Parti şu anda karantinada bulunduğu için normal rafa transfer onaylanamaz.',
+            };
+          }
+          if (
+            isSourceQuarantine &&
+            WAREHOUSE_ZONES.includes(sourceZone as 'A1' | 'B2' | 'C1') &&
+            (!isTargetQuarantine || !WAREHOUSE_ZONES.includes(targetZone as 'A1' | 'B2' | 'C1'))
+          ) {
+            return {
+              success: false,
+              error:
+                'A/B/C Ambar Karantina Kısıtı: A1, B2 ve C1 karantina bölümlerindeki ürünler yalnızca A1, B2 ve C1 karantina bölümlerine aktarılabilir.',
+            };
+          }
+        }
+      }
+
+      // Onay anında güncel 20 Koli raf kapasitesi doğrulaması
+      const plannedPlacements =
+        Array.isArray(req.allocations) && req.allocations.length > 0
+          ? req.allocations.map((a) => ({
+              shelf: a.targetShelf || req.targetShelf,
+              amount: a.amount,
+            }))
+          : [{ shelf: req.targetShelf, amount: req.amount }];
+
+      const plannedPerShelf = new Map<string, number>();
+      for (const p of plannedPlacements) {
+        plannedPerShelf.set(p.shelf, (plannedPerShelf.get(p.shelf) || 0) + p.amount);
+      }
+      for (const [shelfCode, addedQty] of Array.from(plannedPerShelf.entries())) {
+        const freeCap = getShelfRemainingCapacity(shelfCode, products, SHELF_CAPACITY_CARTONS);
+        if (addedQty > freeCap) {
+          return {
+            success: false,
+            error: `Güncel Raf Kapasitesi Yetersiz: ${shelfCode} rafında şu anda yalnızca ${freeCap} Koli boşluk kaldı (Maksimum ${SHELF_CAPACITY_CARTONS} Koli/Raf).`,
+          };
+        }
       }
     }
 
@@ -1072,7 +1422,7 @@ export default function WmsDashboard() {
       {
         type: req.type,
         lotNumber:
-          resolvedAllocations && resolvedAllocations.length > 0
+          req.type === 'STOK_ÇIKIŞI' && resolvedAllocations && resolvedAllocations.length > 0
             ? resolvedAllocations.map((a) => a.lotNumber).join(', ')
             : req.lotNumber,
         amount: req.amount,
@@ -1887,14 +2237,14 @@ export default function WmsDashboard() {
       },
       {
         id: 'STOK_ÇIKIŞI' as ScreenState,
-        title: 'Stok Çıkışı (FEFO Sevkiyat)',
+        title: 'Stok Çıkışı',
         description:
-          'Son kullanma tarihi en yakın olan partiden (FEFO kuralı) miad ve bakiye kontrolüyle güvenli sevkiyat çıkışı yapın.',
+          'Son kullanma tarihi en yakın olan partiden miad ve bakiye kontrolüyle güvenli sevkiyat çıkışı yapın.',
         icon: ArrowUpRight,
-        badge: 'FEFO Öncelikli',
+        badge: '',
         iconTheme: 'text-emerald-700 bg-emerald-50 border-emerald-200',
         hoverBorder: 'hover:border-emerald-500',
-        stat: 'FEFO Sevkiyat',
+        stat: '',
         actionLabel: 'Çıkış Yap',
         onClick: () => {
           setSelectedProduct(null);
@@ -1940,9 +2290,9 @@ export default function WmsDashboard() {
         },
         {
           id: 'AUDIT_LOG' as ScreenState,
-          title: 'Hareket Geçmişi (Denetim İzi)',
+          title: 'Hareket Geçmişi',
           description:
-            'Kendi gerçekleştirdiğiniz giriş, çıkış ve transfer hareket kayıtlarınızı inceleyin (Salt Okunur).',
+            'Kendi gerçekleştirdiğiniz giriş, çıkış ve transfer hareket kayıtlarınızı inceleyin.',
           icon: History,
           badge: `${visibleTransactions.length} Hareket Kaydım`,
           iconTheme: 'text-slate-700 bg-slate-100 border-slate-300',
@@ -1971,7 +2321,7 @@ export default function WmsDashboard() {
       return [
         {
           id: 'APPROVALS' as ScreenState,
-          title: 'Onay Talepleri (Hiyerarşik Kontrol)',
+          title: 'Onay Talepleri',
           description:
             'Depo çalışanlarının gönderdiği stok giriş, çıkış ve transfer taleplerini inceleyin, onaylayın veya reddedin.',
           icon: BellRing,
@@ -2128,9 +2478,11 @@ export default function WmsDashboard() {
         isOnline={isOnline}
         onToggleNetwork={handleToggleNetwork}
         pendingQueueCount={offlineQueue.length}
-        onOpenInventoryModal={handleOpenInventoryModal}
         activeScreen={activeScreen}
         onGoHome={handleGoHome}
+        pendingRequests={pendingRequests}
+        onNotificationClick={handleNotificationClick}
+        onRefreshNotifications={handleRefreshNotifications}
       />
 
       <div className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-8 flex flex-col gap-4 sm:gap-6 pb-24 md:pb-8">
@@ -2340,41 +2692,18 @@ export default function WmsDashboard() {
             <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-2xs space-y-4 sm:space-y-5">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 pb-4 sm:pb-5 border-b border-slate-100">
                 <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full text-[11px] sm:text-xs font-bold border ${
-                        currentRole === 'Admin'
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : currentRole === 'Depo Sorumlusu'
-                          ? 'bg-amber-50 text-amber-800 border-amber-300'
-                          : 'bg-teal-50 text-teal-800 border-teal-200'
-                      }`}
-                    >
-                      {currentRole === 'Admin' ? (
-                        <Settings className="w-3.5 h-3.5" />
-                      ) : currentRole === 'Depo Sorumlusu' ? (
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                      ) : (
-                        <User className="w-3.5 h-3.5" />
-                      )}
-                      Aktif Oturum: {currentRole}
-                    </span>
-                    <span className="text-[11px] sm:text-xs text-slate-500">
-                      Personel: <strong className="text-slate-800 font-semibold">{currentUser?.name}</strong> ({currentUser?.employeeCode})
-                    </span>
-                    <span className="text-xs text-slate-500 hidden md:inline">
-                      {currentRole === 'Admin'
-                        ? '• Sistem ana verileri, karantina yönetimi, personel yetkileri ve talep onaylarını merkezi olarak yönetebilirsiniz.'
-                        : currentRole === 'Depo Sorumlusu'
-                        ? '• Ürün girişi, doğrudan stok hareketleri, personel talep onayları, fiziksel sayım düzeltme ve onaylı işlem geri alma yetkiniz açıktır.'
-                        : '• Barkod sorgulama yapabilir; mal kabul, FEFO sevkiyat ve raf transferi için Depo Sorumlusuna onay isteği gönderebilirsiniz.'}
-                    </span>
-                  </div>
-                  <h2 className="text-lg sm:text-2xl font-bold text-slate-900 pt-0.5 sm:pt-1">
+                  <h2 className="text-lg sm:text-2xl font-bold text-slate-900">
                     {currentRole === 'Admin'
                       ? 'Biorasence Yönetim & Sistem Kontrol Merkezi'
                       : 'Biorasence Depo Operasyon ve Stok Yönetim Merkezi'}
                   </h2>
+                  {currentRole !== 'Depo Çalışanı' && (
+                    <p className="text-xs text-slate-500 hidden md:block">
+                      {currentRole === 'Admin'
+                        ? 'Sistem ana verileri, karantina yönetimi, personel yetkileri ve talep onaylarını merkezi olarak yönetebilirsiniz.'
+                        : 'Ürün girişi, doğrudan stok hareketleri, personel talep onayları, fiziksel sayım düzeltme ve onaylı işlem geri alma yetkiniz açıktır.'}
+                    </p>
+                  )}
                 </div>
 
                 {/* Quick Admin Shortcuts (Only visible to Admin role) */}
@@ -2515,9 +2844,11 @@ export default function WmsDashboard() {
                         <div className={`p-2.5 sm:p-3 rounded-xl border ${card.iconTheme}`}>
                           <IconComponent className="w-5 sm:w-6 h-5 sm:h-6" />
                         </div>
-                        <span className="text-[11px] sm:text-xs font-semibold text-slate-600 bg-slate-100 px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full border border-slate-200 flex items-center gap-1">
-                          {card.badge}
-                        </span>
+                        {card.badge && (
+                          <span className="text-[11px] sm:text-xs font-semibold text-slate-600 bg-slate-100 px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full border border-slate-200 flex items-center gap-1">
+                            {card.badge}
+                          </span>
+                        )}
                       </div>
 
                       <div>
@@ -2536,9 +2867,7 @@ export default function WmsDashboard() {
                           {card.stat}
                         </span>
                       ) : (
-                        <span className="text-[11px] sm:text-xs font-medium text-slate-400">
-                          Detaylı işlem
-                        </span>
+                        <span />
                       )}
                       <span className="inline-flex items-center gap-1 text-xs sm:text-sm font-bold text-teal-700 group-hover:text-teal-800 transition-colors">
                         <span>{card.actionLabel || 'Modülü Aç'}</span>
@@ -2559,6 +2888,8 @@ export default function WmsDashboard() {
             onRejectRequest={handleRejectRequest}
             onRefresh={refreshWarehouseData}
             onBackHome={handleGoHome}
+            focusedRequestId={focusedRequestId}
+            onClearFocusedRequest={() => setFocusedRequestId(null)}
           />
         ) : activeScreen === 'AUDIT_LOG' ? (
           <AuditTrail

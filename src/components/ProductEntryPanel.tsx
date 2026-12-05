@@ -78,12 +78,19 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
   const [imagePreview, setImagePreview] = useState<string | null>(null);
 
   const activeShelves = shelves.filter((s) => s.isActive);
-  const zoneShelves = activeShelves.filter((s) => s.zone === newZone);
+  const selectableEntryShelves = [...activeShelves].sort((a, b) => {
+    const aKar = a.zone === 'KARANTINA' || a.code.toUpperCase().includes('KARANTINA') ? 1 : 0;
+    const bKar = b.zone === 'KARANTINA' || b.code.toUpperCase().includes('KARANTINA') ? 1 : 0;
+    if (aKar !== bKar) return aKar - bKar;
+    return a.code.localeCompare(b.code);
+  });
 
-  // Seçilen ambar bölgesi değiştiğinde başlangıç rafını yalnızca o bölgenin ilk aktif rafına otomatik ata
+  // İlk yüklemede başlangıç rafını mevcut aktif raflardan otomatik seç
   useEffect(() => {
-    setInitialShelf(zoneShelves[0]?.code || '');
-  }, [newZone, shelves]);
+    if (!selectableEntryShelves.some((s) => s.code === initialShelf)) {
+      setInitialShelf(selectableEntryShelves[0]?.code || '');
+    }
+  }, [shelves]);
 
   const handleImageSelect = (file: File | null) => {
     if (!file) {
@@ -199,24 +206,28 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
     }
 
     const createdBatches: Batch[] = [];
+    let resolvedProductZone: Product['zone'] = 'A1';
     if (hasFullBatch) {
-      const selectedShelf = zoneShelves.some((s) => s.code === initialShelf)
-        ? initialShelf
-        : zoneShelves[0]?.code || '';
-      if (!selectedShelf) {
+      const selectedShelfObj =
+        selectableEntryShelves.find((s) => s.code === initialShelf) ||
+        selectableEntryShelves[0];
+      if (!selectedShelfObj) {
         showFeedback(
           'error',
-          `${newZone} ambar bölgesi için tanımlı aktif bir raf bulunamadı. Lütfen Admin'den bu bölgeye raf tanımlamasını isteyin.`
+          'Tanımlı aktif bir raf bulunamadı. Lütfen Admin\'den raf tanımlamasını isteyin.'
         );
         return;
       }
+      resolvedProductZone = selectedShelfObj.zone;
       createdBatches.push({
         batchId: `b-${Date.now()}`,
         lotNumber: initialLot.trim().toUpperCase(),
         expiryDate: initialExpiry,
         quantity: Number(initialQty),
-        shelfLocation: selectedShelf,
-        isQuarantine: selectedShelf.includes('KARANTINA'),
+        shelfLocation: selectedShelfObj.code,
+        isQuarantine:
+          selectedShelfObj.zone === 'KARANTINA' ||
+          selectedShelfObj.code.toUpperCase().includes('KARANTINA'),
       });
     }
 
@@ -242,7 +253,7 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
         unitsPerCarton: Number(newUnitsPerCarton) > 0 ? Number(newUnitsPerCarton) : 24,
         category: newCategory,
         minCriticalStock: Number(newMinStock) >= 0 ? Number(newMinStock) : 5,
-        zone: newZone,
+        zone: resolvedProductZone,
         storageCondition: newStorage.trim() || 'Oda Sıcaklığı (<25°C)',
         imageUrl: finalImageUrl,
         batches: createdBatches,
@@ -620,34 +631,19 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="pe-category" className="block text-xs font-semibold text-slate-700 mb-1">Kategori</label>
-                <select
-                  id="pe-category"
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value as Product['category'])}
-                  className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
-                >
-                  <option value="Vitamin & Mineral">Vitamin &amp; Mineral</option>
-                  <option value="Omega & Yağ Asitleri">Omega &amp; Yağ Asitleri</option>
-                  <option value="Pastil & Bitkisel">Pastil &amp; Bitkisel</option>
-                  <option value="Bağışıklık">Bağışıklık</option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="pe-zone" className="block text-xs font-semibold text-slate-700 mb-1">Ambar Bölgesi</label>
-                <select
-                  id="pe-zone"
-                  value={newZone}
-                  onChange={(e) => setNewZone(e.target.value as Product['zone'])}
-                  className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
-                >
-                  <option value="A1">A1 (Ana Raf)</option>
-                  <option value="B2">B2 (Serin Depo)</option>
-                  <option value="C1">C1 (Pastil Alanı)</option>
-                </select>
-              </div>
+            <div>
+              <label htmlFor="pe-category" className="block text-xs font-semibold text-slate-700 mb-1">Kategori</label>
+              <select
+                id="pe-category"
+                value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value as Product['category'])}
+                className="w-full px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900"
+              >
+                <option value="Vitamin & Mineral">Vitamin &amp; Mineral</option>
+                <option value="Omega & Yağ Asitleri">Omega &amp; Yağ Asitleri</option>
+                <option value="Pastil & Bitkisel">Pastil &amp; Bitkisel</option>
+                <option value="Bağışıklık">Bağışıklık</option>
+              </select>
             </div>
 
             <div>
@@ -697,7 +693,7 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="pe-shelf" className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Başlangıç Rafı
+                    Başlangıç Ambar / Rafı
                   </label>
                   <select
                     id="pe-shelf"
@@ -705,12 +701,12 @@ export const ProductEntryPanel: React.FC<ProductEntryPanelProps> = ({
                     onChange={(e) => setInitialShelf(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono text-slate-900"
                   >
-                    {zoneShelves.length === 0 ? (
-                      <option value="">{newZone} bölgesinde tanımlı raf yok</option>
+                    {selectableEntryShelves.length === 0 ? (
+                      <option value="">Tanımlı aktif raf yok</option>
                     ) : (
-                      zoneShelves.map((s) => (
+                      selectableEntryShelves.map((s) => (
                         <option key={s.id} value={s.code}>
-                          {s.code}
+                          [{s.zone}] {s.code}
                         </option>
                       ))
                     )}
