@@ -23,6 +23,9 @@ import {
   Send,
   Sparkles,
   Layers,
+  UserCheck,
+  User,
+  ClipboardList,
 } from 'lucide-react';
 import {
   Product,
@@ -31,6 +34,9 @@ import {
   SystemRules,
   WarehouseUser,
   OperationRequest,
+  WorkOrder,
+  WorkOrderType,
+  WorkOrderPriority,
   isProductCriticalStock,
   getTotalStockInCartons,
   getProductDisposalDays,
@@ -66,8 +72,31 @@ interface OperationStepViewProps {
   onSelectProduct: (product: Product | null) => void;
   currentRole: UserRole;
   currentUser?: WarehouseUser | null;
+  users?: WarehouseUser[];
+  workOrders?: WorkOrder[];
   operationRequests?: OperationRequest[];
   onOpenApprovals?: () => void;
+  onOpenWorkOrders?: () => void;
+  onAssignWorkOrder?: (input: {
+    type: WorkOrderType;
+    priority: WorkOrderPriority;
+    product: Product;
+    lotNumber: string;
+    amount: number;
+    sourceShelf: string;
+    targetShelf: string;
+    expiryDate?: string;
+    allocations?: Array<{
+      lotNumber: string;
+      amount: number;
+      sourceShelf: string;
+      targetShelf?: string;
+      expiryDate?: string;
+    }>;
+    assignedWorker: WarehouseUser;
+    instructionNote: string;
+    dueAt?: string;
+  }) => { success: boolean; error?: string; workOrderId?: string };
   isOnline: boolean;
   onBackHome: () => void;
   onSwitchMode: (newMode: ActiveOperationMode) => void;
@@ -135,8 +164,12 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
   onSelectProduct,
   currentRole,
   currentUser,
+  users = [],
+  workOrders = [],
   operationRequests = [],
   onOpenApprovals,
+  onOpenWorkOrders,
+  onAssignWorkOrder,
   isOnline,
   onBackHome,
   onSwitchMode,
@@ -167,6 +200,61 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
     targetZone: ShelfLocation['zone'];
     sourceReason: 'OVERFLOW' | 'CONSOLIDATION_SPLIT';
   } | null>(null);
+
+  // Depo Sorumlusu için doğrudan operasyon ekranı içinden Çalışana İş Emri Atama state'leri
+  const canAssignFromOperation =
+    (currentRole === 'Depo Sorumlusu' || currentRole === 'Admin') &&
+    Boolean(onAssignWorkOrder) &&
+    (mode === 'TRANSFER' ||
+      mode === 'STOK_ÇIKIŞI' ||
+      mode === 'STOK_GİRİŞİ' ||
+      mode === 'SAYIM_DÜZELTME');
+
+  const assignableWorkers = React.useMemo(
+    () => users.filter((u) => u.role === 'Depo Çalışanı' && u.isActive !== false),
+    [users]
+  );
+
+  const activeWorkerLoadMap = React.useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const wo of workOrders) {
+      if (wo.status === 'ATANDI' || wo.status === 'İŞLEMDE') {
+        counts[wo.assignedToId] = (counts[wo.assignedToId] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [workOrders]);
+
+  const [executionMethod, setExecutionMethod] = useState<'ASSIGN_WORKER' | 'DIRECT'>(
+    currentRole === 'Depo Sorumlusu' &&
+      (mode === 'TRANSFER' || mode === 'STOK_ÇIKIŞI' || mode === 'STOK_GİRİŞİ')
+      ? 'ASSIGN_WORKER'
+      : 'DIRECT'
+  );
+  const [selectedWorkerId, setSelectedWorkerId] = useState<string>('');
+  const [assignPriority, setAssignPriority] = useState<WorkOrderPriority>('NORMAL');
+  const [assignDueAt, setAssignDueAt] = useState<string>('');
+
+  useEffect(() => {
+    if (!selectedWorkerId && assignableWorkers.length > 0) {
+      setSelectedWorkerId(assignableWorkers[0].id);
+    }
+  }, [assignableWorkers, selectedWorkerId]);
+
+  useEffect(() => {
+    if (!canAssignFromOperation) {
+      setExecutionMethod('DIRECT');
+    } else if (
+      currentRole === 'Depo Sorumlusu' &&
+      (mode === 'TRANSFER' || mode === 'STOK_ÇIKIŞI' || mode === 'STOK_GİRİŞİ')
+    ) {
+      setExecutionMethod('ASSIGN_WORKER');
+    } else if (mode === 'SAYIM_DÜZELTME') {
+      setExecutionMethod('DIRECT');
+    }
+  }, [mode, currentRole, canAssignFromOperation]);
+
+  const isAssigningToWorker = canAssignFromOperation && executionMethod === 'ASSIGN_WORKER';
 
   const meta = MODE_META[mode];
 
@@ -712,6 +800,116 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
       }
     }
 
+    // DEPO SORUMLUSU: ÇALIŞANA İŞ EMRİ ATAMA AKIŞI
+    if (isAssigningToWorker && onAssignWorkOrder) {
+      const targetWorker = assignableWorkers.find((w) => w.id === selectedWorkerId);
+      if (!targetWorker) {
+        setValidationError({
+          title: 'Atanacak Depo Çalışanı Seçilmedi',
+          message:
+            assignableWorkers.length === 0
+              ? 'Sistemde aktif Depo Çalışanı bulunamadı. Admin panelinden Depo Çalışanı hesabı tanımlayabilir veya "Doğrudan Kendim Uygula" seçeneğiyle işlemi tamamlayabilirsiniz.'
+              : 'Lütfen bu iş emrini yerine getirecek Depo Çalışanını listeden seçiniz.',
+        });
+        return;
+      }
+
+      const mappedWorkOrderType: WorkOrderType =
+        mode === 'TRANSFER'
+          ? 'TRANSFER'
+          : mode === 'STOK_ÇIKIŞI'
+          ? 'STOK_ÇIKIŞI'
+          : mode === 'STOK_GİRİŞİ'
+          ? 'STOK_GİRİŞİ'
+          : 'SAYIM_KONTROLÜ';
+
+      const woLotNumber =
+        mode === 'STOK_ÇIKIŞI'
+          ? fefoAllocations.map((a) => a.lotNumber).join(', ')
+          : mode === 'STOK_GİRİŞİ'
+          ? entryLotNumber.trim().toUpperCase()
+          : activeBatch?.lotNumber || '';
+
+      const woSourceShelf =
+        mode === 'STOK_ÇIKIŞI'
+          ? fefoAllocations.length > 1
+            ? `${fefoAllocations[0].sourceShelf} (+${fefoAllocations.length - 1} Raf)`
+            : fefoAllocations[0]?.sourceShelf || 'DEPO'
+          : mode === 'STOK_GİRİŞİ'
+          ? 'MAL-KABUL-ALANI'
+          : activeBatch?.shelfLocation || 'DEPO';
+
+      const woTargetShelf =
+        mode === 'STOK_ÇIKIŞI'
+          ? 'SEVKİYAT-ÇIKIŞ'
+          : mode === 'STOK_GİRİŞİ' || mode === 'TRANSFER'
+          ? targetShelf
+          : activeBatch?.shelfLocation || targetShelf;
+
+      const woAmount =
+        mappedWorkOrderType === 'SAYIM_KONTROLÜ' && activeBatch
+          ? Math.max(1, activeBatch.quantity)
+          : Number(amount);
+
+      const defaultInstruction =
+        mappedWorkOrderType === 'TRANSFER'
+          ? `${woSourceShelf} rafından ${woTargetShelf} konumuna ${woAmount} Koli transfer edilecek.`
+          : mappedWorkOrderType === 'STOK_ÇIKIŞI'
+          ? `FEFO sırasına göre toplam ${woAmount} Koli sevkiyat çıkışına hazırlanacak.`
+          : mappedWorkOrderType === 'STOK_GİRİŞİ'
+          ? `Mal kabul alanındaki ${woLotNumber} partisi (${woAmount} Koli) ${woTargetShelf} rafına yerleştirilecek.`
+          : `${woSourceShelf} rafındaki ${woLotNumber} partisinin fiziksel koli sayımı yapılıp bildirilecek.`;
+
+      setIsSubmitting(true);
+      const assignRes = onAssignWorkOrder({
+        type: mappedWorkOrderType,
+        priority: assignPriority,
+        product: selectedProduct,
+        lotNumber: woLotNumber,
+        amount: woAmount,
+        sourceShelf: woSourceShelf,
+        targetShelf: woTargetShelf,
+        expiryDate:
+          mode === 'STOK_ÇIKIŞI'
+            ? fefoAllocations[0]?.expiryDate
+            : mode === 'STOK_GİRİŞİ'
+            ? entryExpiryDate
+            : activeBatch?.expiryDate,
+        allocations:
+          mode === 'STOK_ÇIKIŞI'
+            ? fefoAllocations.map((a) => ({
+                ...a,
+                targetShelf: 'SEVKİYAT-ÇIKIŞ',
+              }))
+            : undefined,
+        assignedWorker: targetWorker,
+        instructionNote: note.trim() || defaultInstruction,
+        dueAt: assignDueAt ? assignDueAt.replace('T', ' ').substring(0, 16) : undefined,
+      });
+
+      if (assignRes.success) {
+        setSuccessBanner(
+          `${assignRes.workOrderId} nolu iş emri oluşturuldu ve ${targetWorker.name} (${targetWorker.employeeCode}) personeline atandı. Çalışan kendi ekranından görevi görüntüleyip tamamlayabilir.`
+        );
+        setNote('');
+        setAssignDueAt('');
+        if (mode === 'STOK_GİRİŞİ') {
+          setEntryLotNumber('');
+          setEntryExpiryDate('');
+        }
+      } else if (assignRes.error) {
+        setValidationError({
+          title: 'İş Emri Atanamadı',
+          message: assignRes.error,
+        });
+      }
+
+      setTimeout(() => {
+        setIsSubmitting(false);
+      }, 450);
+      return;
+    }
+
     if (mode === 'SAYIM_DÜZELTME' && systemRules.requireCountNote && !note.trim()) {
       setValidationError({
         title: 'Sayım Farkı Açıklaması Zorunludur',
@@ -871,6 +1069,56 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
 
     setIsSubmitting(true);
     setValidationError(null);
+
+    if (isAssigningToWorker && onAssignWorkOrder) {
+      const targetWorker = assignableWorkers.find((w) => w.id === selectedWorkerId);
+      if (!targetWorker) {
+        setIsSubmitting(false);
+        setValidationError({
+          title: 'Atanacak Depo Çalışanı Seçilmedi',
+          message: 'Çoklu raf dağıtım iş emrini atamak için lütfen bir Depo Çalışanı seçiniz.',
+        });
+        return;
+      }
+
+      const assignRes = onAssignWorkOrder({
+        type: mode === 'STOK_GİRİŞİ' ? 'STOK_GİRİŞİ' : 'TRANSFER',
+        priority: assignPriority,
+        product: selectedProduct,
+        lotNumber: baseLot,
+        amount: plan.allocatedTotal,
+        sourceShelf: sourceShelfCode,
+        targetShelf: plan.steps[0]?.shelfCode || targetShelf,
+        expiryDate: mode === 'STOK_GİRİŞİ' ? entryExpiryDate : activeBatch?.expiryDate,
+        allocations: splitAllocations,
+        assignedWorker: targetWorker,
+        instructionNote: resolvedNote,
+        dueAt: assignDueAt ? assignDueAt.replace('T', ' ').substring(0, 16) : undefined,
+      });
+
+      if (assignRes.success) {
+        setDistributionSuggestion(null);
+        setSuccessBanner(
+          `${assignRes.workOrderId} nolu çoklu raf dağıtım iş emri ${targetWorker.name} (${targetWorker.employeeCode}) personeline atandı: ${distributionSummary}`
+        );
+        setNote('');
+        setAssignDueAt('');
+        if (mode === 'STOK_GİRİŞİ') {
+          setEntryLotNumber('');
+          setEntryExpiryDate('');
+        }
+      } else if (assignRes.error) {
+        setValidationError({
+          title: 'Çoklu Raf İş Emri Atanamadı',
+          message: assignRes.error,
+        });
+      }
+
+      setTimeout(() => {
+        setIsSubmitting(false);
+      }, 450);
+      return;
+    }
 
     const res = onExecuteTransaction({
       type: mode === 'STOK_GİRİŞİ' ? 'STOK_GİRİŞİ' : 'TRANSFER',
@@ -1291,9 +1539,14 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                     </div>
                   ) : (
                   <form onSubmit={handleSubmit} className="space-y-4">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                       <h3 className="text-base font-bold text-slate-900">
-                        {meta.title} {isWorkerApprovalMode ? 'Onay Talebi Formu' : 'Kayıt Formu'}
+                        {meta.title}{' '}
+                        {isWorkerApprovalMode
+                          ? 'Onay Talebi Formu'
+                          : isAssigningToWorker
+                          ? '— Çalışana İş Emri Atama'
+                          : 'Kayıt Formu'}
                       </h3>
                       <span className="text-xs font-mono font-bold text-teal-800 bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
                         {mode === 'STOK_ÇIKIŞI'
@@ -1301,6 +1554,190 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                           : `Parti: ${mode === 'STOK_GİRİŞİ' ? entryLotNumber : activeBatch?.lotNumber}`}
                       </span>
                     </div>
+
+                    {/* DEPO SORUMLUSU: İŞLEM YÜRÜTME YÖNTEMİ & ÇALIŞAN ATAMA KARTI */}
+                    {canAssignFromOperation && (
+                      <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                            <UserCheck className="w-4 h-4 text-teal-700" />
+                            <span>İşlem Yürütme Yöntemi</span>
+                          </span>
+                          {onOpenWorkOrders && (
+                            <button
+                              type="button"
+                              onClick={onOpenWorkOrders}
+                              className="self-start sm:self-auto inline-flex items-center gap-1 text-[11px] font-bold text-teal-700 hover:text-teal-900 hover:underline cursor-pointer"
+                            >
+                              <ClipboardList className="w-3.5 h-3.5" />
+                              <span>Tüm İş Emirlerini Gör ({workOrders.filter((w) => w.status === 'ATANDI' || w.status === 'İŞLEMDE').length} Aktif)</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExecutionMethod('ASSIGN_WORKER');
+                              setValidationError(null);
+                            }}
+                            className={`min-h-11 px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                              executionMethod === 'ASSIGN_WORKER'
+                                ? 'bg-teal-700 text-white border-teal-700 shadow-2xs'
+                                : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <UserCheck className="w-4 h-4 shrink-0" />
+                            <span>
+                              {mode === 'SAYIM_DÜZELTME'
+                                ? 'Çalışana Sayım Emri Ata'
+                                : 'Depo Çalışanına İş Emri Ata'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExecutionMethod('DIRECT');
+                              setValidationError(null);
+                            }}
+                            className={`min-h-11 px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                              executionMethod === 'DIRECT'
+                                ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
+                                : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>Doğrudan Kendim Uygula</span>
+                          </button>
+                        </div>
+
+                        {isAssigningToWorker && (
+                          <div className="pt-2 border-t border-slate-200/80 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <label className="text-xs font-bold text-slate-800">
+                                Görevlendirilecek Depo Çalışanını Seçin *
+                              </label>
+                              <span className="text-[11px] font-mono text-slate-500">
+                                Aktif Ambar: <strong className="text-slate-800">{activeSourceZone}</strong>
+                              </span>
+                            </div>
+
+                            {assignableWorkers.length === 0 ? (
+                              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                                Sistemde aktif <strong>Depo Çalışanı</strong> hesabı bulunamadı. Lütfen veritabanında{' '}
+                                <code className="font-mono">supabase_work_orders_migration.sql</code> betiğini çalıştırın veya Admin panelinden Depo Çalışanı ekleyin.
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {assignableWorkers.map((worker) => {
+                                  const isPicked = worker.id === selectedWorkerId;
+                                  const activeTasks = activeWorkerLoadMap[worker.id] || 0;
+                                  const zoneMatches =
+                                    worker.assignedZone.toUpperCase().includes(activeSourceZone) ||
+                                    worker.assignedZone.toLowerCase().includes('tüm');
+
+                                  return (
+                                    <button
+                                      key={worker.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedWorkerId(worker.id);
+                                        setValidationError(null);
+                                      }}
+                                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                                        isPicked
+                                          ? 'bg-teal-50 border-teal-600 ring-1 ring-teal-600'
+                                          : 'bg-white hover:bg-slate-50 border-slate-200'
+                                      }`}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5">
+                                          <User
+                                            className={`w-3.5 h-3.5 shrink-0 ${
+                                              isPicked ? 'text-teal-700' : 'text-slate-400'
+                                            }`}
+                                          />
+                                          <span className="text-xs font-bold text-slate-900 truncate">
+                                            {worker.name}
+                                          </span>
+                                        </div>
+                                        <div className="mt-0.5 text-[11px] font-mono text-slate-500 truncate">
+                                          {worker.employeeCode} • {worker.assignedZone}
+                                        </div>
+                                      </div>
+
+                                      <div className="flex flex-col items-end gap-0.5 shrink-0">
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border tabular-nums ${
+                                            activeTasks > 0
+                                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                          }`}
+                                        >
+                                          {activeTasks} Görev
+                                        </span>
+                                        {zoneMatches && (
+                                          <span className="text-[10px] font-semibold text-teal-700">
+                                            Bölge Uygun
+                                          </span>
+                                        )}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  İş Emri Önceliği
+                                </label>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {(['NORMAL', 'YÜKSEK', 'ACİL'] as WorkOrderPriority[]).map(
+                                    (prio) => {
+                                      const active = assignPriority === prio;
+                                      return (
+                                        <button
+                                          key={prio}
+                                          type="button"
+                                          onClick={() => setAssignPriority(prio)}
+                                          className={`py-1.5 px-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                                            active
+                                              ? prio === 'ACİL'
+                                                ? 'bg-rose-600 text-white border-rose-600'
+                                                : prio === 'YÜKSEK'
+                                                ? 'bg-amber-600 text-white border-amber-600'
+                                                : 'bg-slate-900 text-white border-slate-900'
+                                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                          }`}
+                                        >
+                                          {prio}
+                                        </button>
+                                      );
+                                    }
+                                  )}
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  Hedef Tamamlama Zamanı (Opsiyonel)
+                                </label>
+                                <input
+                                  type="datetime-local"
+                                  value={assignDueAt}
+                                  onChange={(e) => setAssignDueAt(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-mono text-slate-900 focus:outline-none focus:border-teal-600"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* Own Pending Exit Info */}
                     {isOwnPendingExit && pendingExitLock && (
@@ -1449,10 +1886,13 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                     )}
 
                     <div className={mode === 'TRANSFER' ? 'space-y-4' : 'grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4'}>
+                      {!(isAssigningToWorker && mode === 'SAYIM_DÜZELTME') ? (
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                           {mode === 'SAYIM_DÜZELTME'
                             ? 'Fiziksel Sayılan Net Miktar (Koli) *'
+                            : isAssigningToWorker
+                            ? 'İş Emri Miktarı (Koli) *'
                             : 'İşlem Miktarı (Koli) *'}
                         </label>
                         <div className="flex items-center gap-2">
@@ -1541,6 +1981,12 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                           )
                         )}
                       </div>
+                      ) : (
+                        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                          Seçtiğiniz depo çalışanı <strong>{activeBatch?.shelfLocation || '-'}</strong> rafındaki{' '}
+                          <strong className="font-mono">{activeBatch?.lotNumber || '-'}</strong> partisini sahada sayarak fiziksel koli adedini bildirecektir.
+                        </div>
+                      )}
 
                       {mode === 'TRANSFER' ? (
                         <div className="space-y-3">
@@ -2156,6 +2602,8 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                               <span>
                                 {isWorkerApprovalMode
                                   ? 'Öneriyi Onayla ve Dağıtım Talebi Gönder'
+                                  : isAssigningToWorker
+                                  ? 'Öneriyi Onayla ve Çalışana İş Emri Ata'
                                   : 'Öneriyi Onayla ve Raflara Yerleştir'}
                               </span>
                             </button>
@@ -2179,17 +2627,21 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
 
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        {mode === 'SAYIM_DÜZELTME'
+                        {isAssigningToWorker
+                          ? 'Çalışana İletilecek İş Emri Talimatı / Notu'
+                          : mode === 'SAYIM_DÜZELTME'
                           ? 'Sayım Farkı Gerekçesi (Zorunlu) *'
                           : 'İrsaliye / İşlem Açıklaması'}
                       </label>
                       <input
                         type="text"
-                        required={mode === 'SAYIM_DÜZELTME' && systemRules.requireCountNote}
+                        required={!isAssigningToWorker && mode === 'SAYIM_DÜZELTME' && systemRules.requireCountNote}
                         value={note}
                         onChange={(e) => setNote(e.target.value)}
                         placeholder={
-                          mode === 'SAYIM_DÜZELTME'
+                          isAssigningToWorker
+                            ? 'Örn: Partiyi B2 serin depo rafına taşıyıp barkod etiketini doğrulayın...'
+                            : mode === 'SAYIM_DÜZELTME'
                             ? 'Örn: Raf sayımında 2 kutu hasarlı ambalaj tespit edildi.'
                             : 'İsteğe bağlı sipariş veya sevkiyat notu...'
                         }
@@ -2200,8 +2652,16 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                     <div className="pt-2">
                       <button
                         type="submit"
-                        disabled={isSubmitting || (isOwnPendingExit && mode === 'STOK_ÇIKIŞI')}
-                        className={`w-full py-3.5 rounded-xl text-sm sm:text-base font-bold ${meta.btnClass} transition-all shadow-md cursor-pointer disabled:opacity-50 active:scale-[0.99] flex items-center justify-center gap-2`}
+                        disabled={
+                          isSubmitting ||
+                          (isOwnPendingExit && mode === 'STOK_ÇIKIŞI') ||
+                          (isAssigningToWorker && assignableWorkers.length === 0)
+                        }
+                        className={`w-full py-3.5 rounded-xl text-sm sm:text-base font-bold ${
+                          isAssigningToWorker
+                            ? 'bg-teal-700 hover:bg-teal-800 text-white'
+                            : meta.btnClass
+                        } transition-all shadow-md cursor-pointer disabled:opacity-50 active:scale-[0.99] flex items-center justify-center gap-2`}
                       >
                         {isWorkerApprovalMode ? (
                           <>
@@ -2210,6 +2670,22 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
                               {isSubmitting
                                 ? 'Onay İsteği Gönderiliyor...'
                                 : 'Depo Sorumlusuna Onay İsteği Gönder'}
+                            </span>
+                          </>
+                        ) : isAssigningToWorker ? (
+                          <>
+                            <UserCheck className="w-4 h-4" />
+                            <span>
+                              {isSubmitting
+                                ? 'İş Emri Atanıyor...'
+                                : (() => {
+                                    const picked = assignableWorkers.find(
+                                      (w) => w.id === selectedWorkerId
+                                    );
+                                    return picked
+                                      ? `İş Emrini ${picked.name} Personeline Ata`
+                                      : 'Seçili Çalışana İş Emri Ata';
+                                  })()}
                             </span>
                           </>
                         ) : isSubmitting ? (

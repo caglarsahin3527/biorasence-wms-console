@@ -20,11 +20,14 @@ DROP FUNCTION IF EXISTS public.admin_create_staff_account(TEXT, TEXT, TEXT, TEXT
 DROP FUNCTION IF EXISTS public.admin_reset_staff_password(UUID, TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.admin_delete_staff(TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.set_user_role(TEXT, TEXT) CASCADE;
+DROP FUNCTION IF EXISTS public.list_assignable_warehouse_workers() CASCADE;
+DROP FUNCTION IF EXISTS public.is_valid_work_order_assignment(TEXT, TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.resolve_login_email(TEXT) CASCADE;
 DROP FUNCTION IF EXISTS public.is_active_warehouse_user() CASCADE;
 DROP FUNCTION IF EXISTS public.get_current_warehouse_user_id() CASCADE;
 DROP FUNCTION IF EXISTS public.get_current_user_role() CASCADE;
 
+DROP TABLE IF EXISTS public.work_orders CASCADE;
 DROP TABLE IF EXISTS public.operation_requests CASCADE;
 DROP TABLE IF EXISTS public.transactions CASCADE;
 DROP TABLE IF EXISTS public.batches CASCADE;
@@ -166,6 +169,48 @@ CREATE TABLE public.operation_requests (
 CREATE INDEX idx_operation_requests_status ON public.operation_requests(status);
 CREATE INDEX idx_operation_requests_product_lock ON public.operation_requests(product_id, type, status);
 
+-- 1.8 Depo İş Emirleri (Work Orders) Tablosu
+-- Depo Sorumlusu tarafından altında bulunan Depo Çalışanlarına atanan ürün transferi,
+-- stok çıkışı, mal kabul ve fiziksel sayım kontrolü görevlerini izler.
+CREATE TABLE public.work_orders (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL CHECK (type IN ('TRANSFER', 'STOK_ÇIKIŞI', 'STOK_GİRİŞİ', 'SAYIM_KONTROLÜ')),
+  priority TEXT NOT NULL DEFAULT 'NORMAL' CHECK (priority IN ('NORMAL', 'YÜKSEK', 'ACİL')),
+  status TEXT NOT NULL DEFAULT 'ATANDI' CHECK (status IN ('ATANDI', 'İŞLEMDE', 'TAMAMLANDI', 'İPTAL_EDİLDİ')),
+  product_id TEXT NOT NULL REFERENCES public.products(id) ON DELETE CASCADE,
+  product_sku TEXT NOT NULL,
+  product_name TEXT NOT NULL,
+  product_unit TEXT NOT NULL,
+  lot_number TEXT NOT NULL,
+  amount INT NOT NULL CHECK (amount > 0),
+  source_shelf TEXT NOT NULL,
+  target_shelf TEXT NOT NULL,
+  expiry_date DATE,
+  allocations JSONB,
+  assigned_to_id TEXT NOT NULL,
+  assigned_to_name TEXT NOT NULL,
+  assigned_to_code TEXT NOT NULL,
+  assigned_to_zone TEXT NOT NULL DEFAULT 'Tüm Ambarlar',
+  assigned_by_id TEXT NOT NULL,
+  assigned_by_name TEXT NOT NULL,
+  assigned_by_code TEXT NOT NULL,
+  assigned_by_role TEXT NOT NULL CHECK (assigned_by_role IN ('Depo Sorumlusu', 'Admin')),
+  instruction_note TEXT NOT NULL DEFAULT '',
+  worker_note TEXT,
+  counted_quantity INT CHECK (counted_quantity IS NULL OR counted_quantity >= 0),
+  linked_transaction_id TEXT,
+  due_at TIMESTAMPTZ,
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
+  cancelled_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_work_orders_assigned_to_status ON public.work_orders(assigned_to_id, status);
+CREATE INDEX idx_work_orders_status_priority ON public.work_orders(status, priority);
+CREATE INDEX idx_work_orders_product_id ON public.work_orders(product_id);
+CREATE INDEX idx_work_orders_created_at ON public.work_orders(created_at DESC);
+
 -- =============================================================================
 -- 2. KULLANICI ROLÜ TESPİTİ VE YETKİLENDİRME (RBAC) FONKSİYONLARI
 --    GÜVENLİK: Manipüle edilebilir HTTP başlıkları (x-careup-role vb.) ASLA
@@ -292,6 +337,73 @@ $$;
 
 REVOKE ALL ON FUNCTION public.list_quick_login_staff() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.list_quick_login_staff() TO anon, authenticated;
+
+-- 2.6 Depo Sorumlusu ve Admin için iş emri atanabilecek aktif Depo Çalışanlarını dönen RPC
+CREATE OR REPLACE FUNCTION public.list_assignable_warehouse_workers()
+RETURNS TABLE (
+  id TEXT,
+  name TEXT,
+  employee_code TEXT,
+  role TEXT,
+  assigned_zone TEXT,
+  is_active BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+BEGIN
+  IF auth.uid() IS NULL OR public.get_current_user_role() NOT IN ('Depo Sorumlusu', 'Admin') THEN
+    RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Depo Sorumlusu veya Admin atanabilir çalışan listesini görüntüleyebilir.';
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    wu.id,
+    wu.name,
+    wu.employee_code,
+    wu.role,
+    wu.assigned_zone,
+    wu.is_active
+  FROM public.warehouse_users wu
+  WHERE wu.role = 'Depo Çalışanı'
+    AND wu.is_active = true
+  ORDER BY wu.assigned_zone ASC, wu.name ASC;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.list_assignable_warehouse_workers() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.list_assignable_warehouse_workers() TO authenticated;
+
+-- 2.7 İş emri atamasında atayan ve atanan personelin aktifliğini doğrulayan yardımcı fonksiyon
+CREATE OR REPLACE FUNCTION public.is_valid_work_order_assignment(
+  p_assigned_by_id TEXT,
+  p_assigned_to_id TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    EXISTS (
+      SELECT 1
+      FROM public.warehouse_users sup
+      WHERE sup.id = p_assigned_by_id
+        AND sup.role IN ('Depo Sorumlusu', 'Admin')
+        AND sup.is_active = true
+    )
+    AND EXISTS (
+      SELECT 1
+      FROM public.warehouse_users wu
+      WHERE wu.id = p_assigned_to_id
+        AND wu.role = 'Depo Çalışanı'
+        AND wu.is_active = true
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) TO anon, authenticated;
 
 -- =============================================================================
 -- 3. ADMİN İÇİN PERSONEL GİRİŞ (LOG-IN) HESABI YÖNETİMİ (SECURITY DEFINER)
@@ -590,14 +702,22 @@ ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.batches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.operation_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.work_orders ENABLE ROW LEVEL SECURITY;
 
 -- 4.1 OKUMA (SELECT) POLİTİKALARI: Yalnızca oturumu doğrulanmış aktif depo personeli
 CREATE POLICY "Aktif_Personel_Okuma_SystemRules" ON public.system_rules
   FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
 CREATE POLICY "Aktif_Personel_Okuma_Shelves" ON public.shelf_locations
   FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
-CREATE POLICY "Kendi_Profil_Veya_Admin_Okuma_Users" ON public.warehouse_users
-  FOR SELECT TO authenticated USING (auth_user_id = auth.uid() OR public.get_current_user_role() = 'Admin');
+CREATE POLICY "Rol_Bazli_Okuma_Users" ON public.warehouse_users
+  FOR SELECT TO authenticated USING (
+    auth_user_id = auth.uid()
+    OR public.get_current_user_role() = 'Admin'
+    OR (
+      public.get_current_user_role() = 'Depo Sorumlusu'
+      AND role = 'Depo Çalışanı'
+    )
+  );
 CREATE POLICY "Aktif_Personel_Okuma_Products" ON public.products
   FOR SELECT TO authenticated USING (public.is_active_warehouse_user());
 CREATE POLICY "Aktif_Personel_Okuma_Batches" ON public.batches
@@ -697,6 +817,59 @@ CREATE POLICY "Personel_Talep_Olusturma" ON public.operation_requests
 CREATE POLICY "Sorumlu_Ve_Admin_Talep_Onay_Red" ON public.operation_requests
   FOR UPDATE TO authenticated USING (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'))
   WITH CHECK (public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin'));
+
+-- 4.6 DEPO İŞ EMİRLERİ (WORK_ORDERS) POLİTİKALARI
+CREATE POLICY "Rol_Bazli_Okuma_WorkOrders" ON public.work_orders
+  FOR SELECT TO anon, authenticated USING (
+    auth.uid() IS NULL
+    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    OR (
+      public.get_current_user_role() = 'Depo Çalışanı'
+      AND public.get_current_warehouse_user_id() IS NOT NULL
+      AND assigned_to_id = public.get_current_warehouse_user_id()
+    )
+  );
+
+CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Atama" ON public.work_orders
+  FOR INSERT TO anon, authenticated WITH CHECK (
+    assigned_by_role IN ('Depo Sorumlusu', 'Admin')
+    AND public.is_valid_work_order_assignment(assigned_by_id, assigned_to_id)
+    AND (
+      auth.uid() IS NULL
+      OR (
+        public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+        AND assigned_by_role = public.get_current_user_role()
+        AND assigned_by_id = public.get_current_warehouse_user_id()
+      )
+    )
+  );
+
+CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Guncelleme" ON public.work_orders
+  FOR UPDATE TO anon, authenticated USING (
+    auth.uid() IS NULL
+    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  )
+  WITH CHECK (
+    auth.uid() IS NULL
+    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  );
+
+CREATE POLICY "Calisan_Kendi_Is_Emri_Durum_Guncelleme" ON public.work_orders
+  FOR UPDATE TO authenticated USING (
+    public.get_current_user_role() = 'Depo Çalışanı'
+    AND public.get_current_warehouse_user_id() IS NOT NULL
+    AND assigned_to_id = public.get_current_warehouse_user_id()
+    AND status IN ('ATANDI', 'İŞLEMDE')
+  )
+  WITH CHECK (
+    public.get_current_user_role() = 'Depo Çalışanı'
+    AND public.get_current_warehouse_user_id() IS NOT NULL
+    AND assigned_to_id = public.get_current_warehouse_user_id()
+    AND status IN ('İŞLEMDE', 'TAMAMLANDI')
+  );
+
+CREATE POLICY "Admin_Is_Emri_Silme" ON public.work_orders
+  FOR DELETE TO authenticated USING (public.get_current_user_role() = 'Admin');
 
 -- =============================================================================
 -- 5. VARSAYILAN AMBAR & RAF KONUMLARI (A1, B2, C1, KARANTINA)

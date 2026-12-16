@@ -8,6 +8,8 @@ import {
   SystemRules,
   UserRole,
   OperationRequest,
+  WorkOrder,
+  WorkOrderStatus,
 } from '@/data/mockData';
 
 /**
@@ -247,6 +249,81 @@ export async function getAuthenticatedWarehouseUser(): Promise<{
   };
 }
 
+function formatIsoDisplay(iso?: string | null): string | undefined {
+  if (!iso) return undefined;
+  try {
+    return new Date(iso).toISOString().replace('T', ' ').substring(0, 16);
+  } catch {
+    return undefined;
+  }
+}
+
+function mapWorkOrderRow(r: any): WorkOrder {
+  return {
+    id: r.id,
+    type: r.type,
+    priority: r.priority || 'NORMAL',
+    status: r.status,
+    productId: r.product_id,
+    productSku: r.product_sku,
+    productName: r.product_name,
+    productUnit: r.product_unit,
+    lotNumber: r.lot_number,
+    amount: r.amount,
+    sourceShelf: r.source_shelf,
+    targetShelf: r.target_shelf,
+    expiryDate: r.expiry_date || undefined,
+    allocations: Array.isArray(r.allocations) ? r.allocations : undefined,
+    assignedToId: r.assigned_to_id,
+    assignedToName: r.assigned_to_name,
+    assignedToCode: r.assigned_to_code,
+    assignedToZone: r.assigned_to_zone || 'Tüm Ambarlar',
+    assignedById: r.assigned_by_id,
+    assignedByName: r.assigned_by_name,
+    assignedByCode: r.assigned_by_code,
+    assignedByRole: r.assigned_by_role,
+    instructionNote: r.instruction_note || '',
+    workerNote: r.worker_note || undefined,
+    countedQuantity:
+      typeof r.counted_quantity === 'number' ? r.counted_quantity : undefined,
+    linkedTransactionId: r.linked_transaction_id || undefined,
+    dueAt: formatIsoDisplay(r.due_at),
+    startedAt: formatIsoDisplay(r.started_at),
+    completedAt: formatIsoDisplay(r.completed_at),
+    cancelledAt: formatIsoDisplay(r.cancelled_at),
+    createdAt: formatIsoDisplay(r.created_at) || '',
+  };
+}
+
+/**
+ * Depo Sorumlusu veya Admin için iş emri atanabilecek aktif Depo Çalışanı listesini getirir.
+ */
+export async function fetchAssignableWorkers(): Promise<WarehouseUser[]> {
+  try {
+    const client = getSupabaseClient();
+    const { data: rpcData, error: rpcErr } = await client.rpc(
+      'list_assignable_warehouse_workers'
+    );
+    if (!rpcErr && Array.isArray(rpcData)) {
+      return rpcData.map((u: any) => ({
+        id: u.id,
+        name: u.name,
+        employeeCode: u.employee_code,
+        role: u.role as UserRole,
+        assignedZone: u.assigned_zone || 'Tüm Ambarlar',
+        isActive: u.is_active !== false,
+      }));
+    }
+
+    const staffFallback = await fetchQuickLoginStaff();
+    return staffFallback.filter(
+      (u) => u.role === 'Depo Çalışanı' && u.isActive !== false
+    );
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Supabase'den kimliği doğrulanmış oturum kapsamında depo verilerini çeker.
  * Tüm filtrelemeler PostgreSQL RLS (auth.uid() + rol) tarafından sunucu tarafında zorunlu kılınır.
@@ -257,19 +334,28 @@ export async function fetchAllWarehouseData(
 ) {
   const client = getSupabaseClient();
 
-  const [productsRes, batchesRes, transactionsRes, shelvesRes, usersRes, rulesRes, requestsRes] =
-    await Promise.all([
-      client.from('products').select('*').order('created_at', { ascending: true }),
-      client.from('batches').select('*').order('expiry_date', { ascending: true }),
-      client.from('transactions').select('*').order('created_at', { ascending: false }),
-      client.from('shelf_locations').select('*').order('code', { ascending: true }),
-      client
-        .from('warehouse_users')
-        .select('id, auth_user_id, name, employee_code, email, role, assigned_zone, is_active')
-        .order('created_at', { ascending: true }),
-      client.from('system_rules').select('*').eq('id', 1).maybeSingle(),
-      client.from('operation_requests').select('*').order('created_at', { ascending: false }),
-    ]);
+  const [
+    productsRes,
+    batchesRes,
+    transactionsRes,
+    shelvesRes,
+    usersRes,
+    rulesRes,
+    requestsRes,
+    workOrdersRes,
+  ] = await Promise.all([
+    client.from('products').select('*').order('created_at', { ascending: true }),
+    client.from('batches').select('*').order('expiry_date', { ascending: true }),
+    client.from('transactions').select('*').order('created_at', { ascending: false }),
+    client.from('shelf_locations').select('*').order('code', { ascending: true }),
+    client
+      .from('warehouse_users')
+      .select('id, auth_user_id, name, employee_code, email, role, assigned_zone, is_active')
+      .order('created_at', { ascending: true }),
+    client.from('system_rules').select('*').eq('id', 1).maybeSingle(),
+    client.from('operation_requests').select('*').order('created_at', { ascending: false }),
+    client.from('work_orders').select('*').order('created_at', { ascending: false }),
+  ]);
 
   if (productsRes.error) throw productsRes.error;
   if (batchesRes.error) throw batchesRes.error;
@@ -343,7 +429,7 @@ export async function fetchAllWarehouseData(
     isActive: s.is_active,
   }));
 
-  const users: WarehouseUser[] = (usersRes.data || []).map((u: any) => ({
+  let users: WarehouseUser[] = (usersRes.data || []).map((u: any) => ({
     id: u.id,
     authUserId: u.auth_user_id,
     name: u.name,
@@ -353,6 +439,19 @@ export async function fetchAllWarehouseData(
     assignedZone: u.assigned_zone,
     isActive: u.is_active,
   }));
+
+  if (
+    (_role === 'Depo Sorumlusu' || _role === 'Admin') &&
+    !users.some((u) => u.role === 'Depo Çalışanı')
+  ) {
+    const assignableWorkers = await fetchAssignableWorkers();
+    const existingIds = new Set(users.map((u) => u.id));
+    for (const worker of assignableWorkers) {
+      if (!existingIds.has(worker.id)) {
+        users = [...users, worker];
+      }
+    }
+  }
 
   const systemRules: SystemRules | null = rulesRes.data
     ? {
@@ -395,6 +494,10 @@ export async function fetchAllWarehouseData(
         reviewNote: r.review_note || undefined,
       }));
 
+  const workOrders: WorkOrder[] | null = workOrdersRes.error
+    ? null
+    : (workOrdersRes.data || []).map(mapWorkOrderRow);
+
   return {
     products,
     transactions,
@@ -402,6 +505,7 @@ export async function fetchAllWarehouseData(
     users,
     systemRules,
     operationRequests,
+    workOrders,
   };
 }
 
@@ -574,6 +678,117 @@ export async function updateOperationRequestStatus(
         review_note: updates.reviewNote || null,
       })
       .eq('id', reqId);
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Yalnızca work_orders tablosunu Supabase'den çeker (canlı görev senkronizasyonu için).
+ */
+export async function fetchWorkOrders(): Promise<WorkOrder[] | null> {
+  try {
+    const client = getSupabaseClient();
+    const { data, error } = await client
+      .from('work_orders')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      return null;
+    }
+
+    return (data || []).map(mapWorkOrderRow);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Supabase'e yeni bir depo iş emri (work_orders) kaydeder.
+ */
+export async function insertWorkOrder(
+  wo: WorkOrder
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const sb = getSupabaseClient();
+    const { error } = await sb.from('work_orders').insert({
+      id: wo.id,
+      type: wo.type,
+      priority: wo.priority,
+      status: wo.status,
+      product_id: wo.productId,
+      product_sku: wo.productSku,
+      product_name: wo.productName,
+      product_unit: wo.productUnit,
+      lot_number: wo.lotNumber,
+      amount: wo.amount,
+      source_shelf: wo.sourceShelf,
+      target_shelf: wo.targetShelf,
+      expiry_date: wo.expiryDate || null,
+      allocations: wo.allocations || null,
+      assigned_to_id: wo.assignedToId,
+      assigned_to_name: wo.assignedToName,
+      assigned_to_code: wo.assignedToCode,
+      assigned_to_zone: wo.assignedToZone,
+      assigned_by_id: wo.assignedById,
+      assigned_by_name: wo.assignedByName,
+      assigned_by_code: wo.assignedByCode,
+      assigned_by_role: wo.assignedByRole,
+      instruction_note: wo.instructionNote,
+      due_at: wo.dueAt ? new Date(wo.dueAt.replace(' ', 'T')).toISOString() : null,
+    });
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Supabase'de mevcut bir iş emrinin durumunu, saha notunu veya sayım sonucunu günceller.
+ */
+export async function updateWorkOrderStatus(
+  woId: string,
+  updates: {
+    status: WorkOrderStatus;
+    workerNote?: string;
+    countedQuantity?: number;
+    linkedTransactionId?: string;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const sb = getSupabaseClient();
+    const nowIso = new Date().toISOString();
+    const payload: Record<string, any> = {
+      status: updates.status,
+    };
+
+    if (updates.workerNote !== undefined) {
+      payload.worker_note = updates.workerNote || null;
+    }
+    if (updates.countedQuantity !== undefined) {
+      payload.counted_quantity = updates.countedQuantity;
+    }
+    if (updates.linkedTransactionId !== undefined) {
+      payload.linked_transaction_id = updates.linkedTransactionId || null;
+    }
+    if (updates.status === 'İŞLEMDE') {
+      payload.started_at = nowIso;
+    } else if (updates.status === 'TAMAMLANDI') {
+      payload.completed_at = nowIso;
+    } else if (updates.status === 'İPTAL_EDİLDİ') {
+      payload.cancelled_at = nowIso;
+    }
+
+    const { error } = await sb.from('work_orders').update(payload).eq('id', woId);
     if (error) {
       return { success: false, error: error.message };
     }

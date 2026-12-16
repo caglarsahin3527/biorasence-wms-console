@@ -206,6 +206,44 @@ export interface OperationRequest {
   reviewNote?: string;
 }
 
+export type WorkOrderType = 'TRANSFER' | 'STOK_ÇIKIŞI' | 'STOK_GİRİŞİ' | 'SAYIM_KONTROLÜ';
+export type WorkOrderPriority = 'NORMAL' | 'YÜKSEK' | 'ACİL';
+export type WorkOrderStatus = 'ATANDI' | 'İŞLEMDE' | 'TAMAMLANDI' | 'İPTAL_EDİLDİ';
+
+export interface WorkOrder {
+  id: string;
+  type: WorkOrderType;
+  priority: WorkOrderPriority;
+  status: WorkOrderStatus;
+  productId: string;
+  productSku: string;
+  productName: string;
+  productUnit: string;
+  lotNumber: string;
+  amount: number;
+  sourceShelf: string;
+  targetShelf: string;
+  expiryDate?: string;
+  allocations?: OperationAllocation[];
+  assignedToId: string;
+  assignedToName: string;
+  assignedToCode: string;
+  assignedToZone: string;
+  assignedById: string;
+  assignedByName: string;
+  assignedByCode: string;
+  assignedByRole: UserRole;
+  instructionNote: string;
+  workerNote?: string;
+  countedQuantity?: number;
+  linkedTransactionId?: string;
+  dueAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  cancelledAt?: string;
+  createdAt: string;
+}
+
 export interface Transaction {
   id: string;
   timestamp: string;

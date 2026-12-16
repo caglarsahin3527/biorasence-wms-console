@@ -18,8 +18,11 @@ import {
   CheckCircle2,
   Lock,
   RefreshCw,
+  ClipboardList,
+  ClipboardCheck,
+  AlertTriangle,
 } from 'lucide-react';
-import { OperationRequest, UserRole, WarehouseUser } from '../data/mockData';
+import { OperationRequest, UserRole, WarehouseUser, WorkOrder } from '../data/mockData';
 
 interface HeaderProps {
   currentRole: UserRole;
@@ -32,6 +35,8 @@ interface HeaderProps {
   onGoHome: () => void;
   pendingRequests?: OperationRequest[];
   onNotificationClick?: (requestId?: string) => void;
+  assignedWorkOrders?: WorkOrder[];
+  onWorkOrderNotificationClick?: (workOrderId?: string) => void;
   onRefreshNotifications?: () => Promise<void> | void;
 }
 
@@ -51,6 +56,11 @@ const NOTIFICATION_TYPE_META = {
     icon: ArrowLeftRight,
     badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   },
+  SAYIM_KONTROLÜ: {
+    label: 'Sayım Kontrolü',
+    icon: ClipboardCheck,
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
 };
 
 export const Header: React.FC<HeaderProps> = ({
@@ -64,15 +74,19 @@ export const Header: React.FC<HeaderProps> = ({
   onGoHome,
   pendingRequests = [],
   onNotificationClick,
+  assignedWorkOrders = [],
+  onWorkOrderNotificationClick,
   onRefreshNotifications,
 }) => {
   const canReviewRequests =
     currentRole === 'Depo Sorumlusu' || currentRole === 'Admin';
+  const isWorkerRole = currentRole === 'Depo Çalışanı';
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isRefreshingNotifs, setIsRefreshingNotifs] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement>(null);
 
   const pendingCount = pendingRequests.length;
+  const activeWorkerOrderCount = assignedWorkOrders.length;
 
   useEffect(() => {
     if (!isNotifOpen) return;
@@ -122,6 +136,11 @@ export const Header: React.FC<HeaderProps> = ({
   const handleSelectNotification = (requestId?: string) => {
     setIsNotifOpen(false);
     onNotificationClick?.(requestId);
+  };
+
+  const handleSelectWorkOrderNotification = (workOrderId?: string) => {
+    setIsNotifOpen(false);
+    onWorkOrderNotificationClick?.(workOrderId);
   };
   return (
     <header className="sticky top-0 z-30 w-full bg-white/95 backdrop-blur-md border-b border-slate-200 shadow-2xs">
@@ -217,6 +236,190 @@ export const Header: React.FC<HeaderProps> = ({
               </>
             )}
           </div>
+
+          {/* Worker Assigned Work Orders Notification Bell (Depo Çalışanı) */}
+          {isWorkerRole && onWorkOrderNotificationClick && (
+            <div ref={notifContainerRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleNotifications}
+                aria-label={
+                  activeWorkerOrderCount > 0
+                    ? `İş Emri Bildirimleri (${activeWorkerOrderCount} aktif görev)`
+                    : 'İş Emri Bildirimleri (Aktif görev yok)'
+                }
+                aria-expanded={isNotifOpen}
+                aria-haspopup="true"
+                title={
+                  activeWorkerOrderCount > 0
+                    ? `Size atanmış ${activeWorkerOrderCount} aktif iş emri var`
+                    : 'Size atanmış bekleyen iş emri yok'
+                }
+                className={`relative flex items-center justify-center p-2 rounded-xl border transition-all cursor-pointer ${
+                  activeWorkerOrderCount > 0
+                    ? isNotifOpen
+                      ? 'bg-teal-100 border-teal-400 text-teal-900 shadow-xs'
+                      : 'bg-teal-50 hover:bg-teal-100 border-teal-300 text-teal-800'
+                    : isNotifOpen
+                    ? 'bg-slate-200 border-slate-300 text-slate-900'
+                    : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {activeWorkerOrderCount > 0 ? (
+                  <BellRing className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Bell className="w-4 h-4 shrink-0" />
+                )}
+
+                {activeWorkerOrderCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-mono font-bold leading-none flex items-center justify-center ring-2 ring-white shadow-xs tabular-nums">
+                    {activeWorkerOrderCount > 99 ? '99+' : activeWorkerOrderCount}
+                  </span>
+                )}
+              </button>
+
+              {isNotifOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Atanan İş Emirleri Bildirimleri"
+                  className="absolute right-0 mt-2 w-[min(92vw,23rem)] sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-xl ring-1 ring-slate-900/5 overflow-hidden z-50"
+                >
+                  <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ClipboardList
+                        className={`w-4 h-4 shrink-0 ${
+                          activeWorkerOrderCount > 0 ? 'text-teal-700' : 'text-slate-500'
+                        }`}
+                      />
+                      <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                        Bana Atanan İş Emirleri
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-full border tabular-nums ${
+                          activeWorkerOrderCount > 0
+                            ? 'bg-teal-50 text-teal-800 border-teal-200'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        }`}
+                      >
+                        {activeWorkerOrderCount > 0
+                          ? `${activeWorkerOrderCount} Aktif`
+                          : 'Tamamlandı'}
+                      </span>
+                      {onRefreshNotifications && (
+                        <button
+                          type="button"
+                          onClick={handleManualRefresh}
+                          title="İş Emirlerini Yenile"
+                          aria-label="İş Emirlerini Yenile"
+                          className="p-1 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              isRefreshingNotifs ? 'animate-spin' : ''
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-[60vh] overflow-y-auto divide-y divide-slate-100">
+                    {activeWorkerOrderCount === 0 ? (
+                      <div className="px-5 py-8 text-center space-y-2">
+                        <div className="w-10 h-10 mx-auto rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-600">
+                          <CheckCircle2 className="w-5 h-5" />
+                        </div>
+                        <p className="text-xs sm:text-sm font-bold text-slate-800">
+                          Bekleyen iş emriniz bulunmuyor
+                        </p>
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          Depo Sorumlusu tarafından size yeni bir saha görevi atandığında burada listelenecektir.
+                        </p>
+                      </div>
+                    ) : (
+                      assignedWorkOrders.map((wo, index) => {
+                        const typeMeta = NOTIFICATION_TYPE_META[wo.type];
+                        const TypeIcon = typeMeta.icon;
+                        const isUrgent = wo.priority === 'ACİL';
+
+                        return (
+                          <button
+                            key={wo.id}
+                            type="button"
+                            onClick={() => handleSelectWorkOrderNotification(wo.id)}
+                            className="w-full text-left px-3.5 py-3 hover:bg-teal-50/50 active:bg-teal-50 transition-colors flex items-start gap-3 group cursor-pointer"
+                          >
+                            <span
+                              className={`mt-0.5 w-6 h-6 rounded-full font-mono text-xs font-bold flex items-center justify-center shrink-0 border tabular-nums ${
+                                isUrgent
+                                  ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                  : 'bg-teal-100 text-teal-900 border-teal-300'
+                              }`}
+                            >
+                              {index + 1}
+                            </span>
+
+                            <div className="flex-1 min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold border ${typeMeta.badgeClass}`}
+                                >
+                                  <TypeIcon className="w-3 h-3" />
+                                  {typeMeta.label}
+                                </span>
+                                <span className="font-mono text-[10px] font-semibold text-slate-500">
+                                  {wo.id}
+                                </span>
+                                {isUrgent && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                                    <AlertTriangle className="w-2.5 h-2.5" />
+                                    Acil
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="text-xs font-bold text-slate-900 group-hover:text-teal-800 transition-colors truncate">
+                                {wo.productName}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
+                                <span className="font-mono font-bold text-teal-700 tabular-nums">
+                                  {wo.amount} Koli
+                                </span>
+                                <span className="text-slate-300">•</span>
+                                <span className="truncate font-medium">
+                                  Sorumlu: {wo.assignedByName}
+                                </span>
+                              </div>
+
+                              <div className="text-[10px] font-mono text-slate-400">
+                                {wo.sourceShelf} -&gt; {wo.targetShelf}
+                              </div>
+                            </div>
+
+                            <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-teal-700 group-hover:translate-x-0.5 transition-all shrink-0 mt-1" />
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectWorkOrderNotification()}
+                      className="w-full py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <span>Tüm İş Emirlerime Git</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Approval Requests Notification Bell (Immediately left of Logout) */}
           {canReviewRequests && onNotificationClick && (

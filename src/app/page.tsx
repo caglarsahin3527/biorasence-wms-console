@@ -7,6 +7,8 @@ import {
   ArrowUpRight,
   ArrowLeftRight,
   ClipboardCheck,
+  ClipboardList,
+  UserCheck,
   History,
   AlertTriangle,
   Clock,
@@ -30,6 +32,7 @@ import { InventoryModal } from '@/components/InventoryModal';
 import { ProductEntryPanel } from '@/components/ProductEntryPanel';
 import { ApprovalRequestsPanel } from '@/components/ApprovalRequestsPanel';
 import { QuarantineListPanel } from '@/components/QuarantineListPanel';
+import { WorkOrdersPanel } from '@/components/WorkOrdersPanel';
 import {
   Product,
   Transaction,
@@ -38,6 +41,9 @@ import {
   SystemRules,
   UserRole,
   OperationRequest,
+  WorkOrder,
+  WorkOrderType,
+  WorkOrderPriority,
   QuarantineBatchItem,
   DEFAULT_SYSTEM_RULES,
   DEFAULT_SHELVES,
@@ -64,6 +70,9 @@ import {
   fetchOperationRequests,
   insertOperationRequest,
   updateOperationRequestStatus,
+  fetchWorkOrders,
+  insertWorkOrder,
+  updateWorkOrderStatus,
   insertTransactionToSupabase,
 } from '@/lib/supabase';
 
@@ -74,6 +83,7 @@ type ScreenState =
   | 'ADMIN_PANEL'
   | 'PRODUCT_ENTRY'
   | 'APPROVALS'
+  | 'WORK_ORDERS'
   | 'QUARANTINE';
 
 const SCREEN_TO_SLUG: Record<ScreenState, string> = {
@@ -84,6 +94,7 @@ const SCREEN_TO_SLUG: Record<ScreenState, string> = {
   TRANSFER: 'transfer',
   SAYIM_DÜZELTME: 'sayim-duzeltme',
   APPROVALS: 'onay-talepleri',
+  WORK_ORDERS: 'is-emirleri',
   AUDIT_LOG: 'denetim-kaydi',
   ADMIN_PANEL: 'admin',
   PRODUCT_ENTRY: 'yeni-urun',
@@ -105,6 +116,10 @@ const SLUG_TO_SCREEN: Record<string, ScreenState> = {
   onay_talepleri: 'APPROVALS',
   approvals: 'APPROVALS',
   onaylar: 'APPROVALS',
+  'is-emirleri': 'WORK_ORDERS',
+  is_emirleri: 'WORK_ORDERS',
+  'work-orders': 'WORK_ORDERS',
+  work_orders: 'WORK_ORDERS',
   'denetim-kaydi': 'AUDIT_LOG',
   denetim_kaydi: 'AUDIT_LOG',
   'audit-log': 'AUDIT_LOG',
@@ -129,6 +144,7 @@ const SCREEN_TITLES: Record<ScreenState, string> = {
   TRANSFER: 'Depo & Raf Transferi • Biorasence WMS',
   SAYIM_DÜZELTME: 'Sayım & Stok Düzeltme • Biorasence WMS',
   APPROVALS: 'Onay Bekleyen Talepler • Biorasence WMS',
+  WORK_ORDERS: 'İş Emirleri & Saha Görev Yönetimi • Biorasence WMS',
   AUDIT_LOG: 'İşlem Denetim Kaydı • Biorasence WMS',
   ADMIN_PANEL: 'Admin Yönetim Paneli • Biorasence WMS',
   PRODUCT_ENTRY: 'Yeni Ürün Kartı Tanımlama • Biorasence WMS',
@@ -160,11 +176,14 @@ export default function WmsDashboard() {
   const [users, setUsers] = useState<WarehouseUser[]>([]);
   const [systemRules, setSystemRules] = useState<SystemRules>(DEFAULT_SYSTEM_RULES);
   const [operationRequests, setOperationRequests] = useState<OperationRequest[]>([]);
+  const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
 
   const [currentUser, setCurrentUser] = useState<WarehouseUser | null>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [preselectedLot, setPreselectedLot] = useState<string | null>(null);
+  const [preselectedWorkOrderType, setPreselectedWorkOrderType] =
+    useState<WorkOrderType | null>(null);
   const currentRole: UserRole = currentUser?.role || 'Depo Çalışanı';
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [offlineQueue, setOfflineQueue] = useState<any[]>([]);
@@ -174,6 +193,7 @@ export default function WmsDashboard() {
   const [activeScreen, setActiveScreen] = useState<ScreenState>('HOME');
   const [isInventoryModalOpen, setIsInventoryModalOpen] = useState<boolean>(false);
   const [focusedRequestId, setFocusedRequestId] = useState<string | null>(null);
+  const [focusedWorkOrderId, setFocusedWorkOrderId] = useState<string | null>(null);
 
   // Sayfalar ve modlar arası tarayıcı geçmişi (Browser History / Geri ve İleri Tuşları) senkronizasyonu
   const navigateToScreen = (targetScreen: ScreenState, replace: boolean = false) => {
@@ -371,6 +391,7 @@ export default function WmsDashboard() {
       localStorage.removeItem('careup_users_v4');
       localStorage.removeItem('careup_rules_v4');
       localStorage.removeItem('careup_operation_requests_v4');
+      localStorage.removeItem('careup_work_orders_v4');
     } catch {}
   };
 
@@ -464,6 +485,15 @@ export default function WmsDashboard() {
             );
           } catch {}
         }
+        if (remote.workOrders !== null) {
+          setWorkOrders(remote.workOrders);
+          try {
+            localStorage.setItem(
+              'careup_work_orders_v4',
+              JSON.stringify(remote.workOrders)
+            );
+          } catch {}
+        }
 
         const freshUser = remote.users.find(
           (u) => u.id === authenticatedUser.id || u.authUserId === authenticatedUser.authUserId
@@ -492,6 +522,7 @@ export default function WmsDashboard() {
         const savedShelves = localStorage.getItem('careup_shelves_v4');
         const savedRules = localStorage.getItem('careup_rules_v4');
         const savedRequests = localStorage.getItem('careup_operation_requests_v4');
+        const savedWorkOrders = localStorage.getItem('careup_work_orders_v4');
 
         if (savedProducts) {
           const parsedP = JSON.parse(savedProducts);
@@ -519,6 +550,7 @@ export default function WmsDashboard() {
         }
         if (savedRules) setSystemRules(JSON.parse(savedRules));
         if (savedRequests) setOperationRequests(JSON.parse(savedRequests));
+        if (savedWorkOrders) setWorkOrders(JSON.parse(savedWorkOrders));
       } catch {
         // Önbellek okunamazsa temiz başla
       } finally {
@@ -554,6 +586,7 @@ export default function WmsDashboard() {
           setShelves([]);
           setUsers([]);
           setOperationRequests([]);
+          setWorkOrders([]);
           setSelectedProduct(null);
           setIsCheckingAuth(false);
           setIsLoadingData(false);
@@ -587,6 +620,7 @@ export default function WmsDashboard() {
           setShelves([]);
           setUsers([]);
           setOperationRequests([]);
+          setWorkOrders([]);
           setSelectedProduct(null);
         }
       });
@@ -607,9 +641,15 @@ export default function WmsDashboard() {
     let isCancelled = false;
 
     const syncRequests = async () => {
-      const latest = await fetchOperationRequests(currentRole);
-      if (!isCancelled && latest !== null) {
-        persistOperationRequests(latest);
+      const [latestReqs, latestOrders] = await Promise.all([
+        fetchOperationRequests(currentRole),
+        fetchWorkOrders(),
+      ]);
+      if (!isCancelled && latestReqs !== null) {
+        persistOperationRequests(latestReqs);
+      }
+      if (!isCancelled && latestOrders !== null) {
+        persistWorkOrders(latestOrders);
       }
     };
 
@@ -628,6 +668,14 @@ export default function WmsDashboard() {
           }
         } catch {}
       }
+      if (event.key === 'careup_work_orders_v4' && event.newValue) {
+        try {
+          const parsedOrders: WorkOrder[] = JSON.parse(event.newValue);
+          if (!isCancelled) {
+            setWorkOrders(parsedOrders);
+          }
+        } catch {}
+      }
     };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('storage', handleStorage);
@@ -642,9 +690,15 @@ export default function WmsDashboard() {
 
   const handleRefreshNotifications = async () => {
     if (!currentUser || !isOnline) return;
-    const latest = await fetchOperationRequests(currentRole);
+    const [latest, latestOrders] = await Promise.all([
+      fetchOperationRequests(currentRole),
+      fetchWorkOrders(),
+    ]);
     if (latest !== null) {
       persistOperationRequests(latest);
+    }
+    if (latestOrders !== null) {
+      persistWorkOrders(latestOrders);
     }
   };
 
@@ -655,6 +709,15 @@ export default function WmsDashboard() {
       setFocusedRequestId(null);
     }
     navigateToScreen('APPROVALS');
+  };
+
+  const handleWorkOrderNotificationClick = (workOrderId?: string) => {
+    if (workOrderId) {
+      setFocusedWorkOrderId(workOrderId);
+    } else {
+      setFocusedWorkOrderId(null);
+    }
+    navigateToScreen('WORK_ORDERS');
   };
 
   const handleLogout = async () => {
@@ -705,6 +768,15 @@ export default function WmsDashboard() {
     }
   };
 
+  const persistWorkOrders = (nextOrders: WorkOrder[]) => {
+    setWorkOrders(nextOrders);
+    try {
+      localStorage.setItem('careup_work_orders_v4', JSON.stringify(nextOrders));
+    } catch (e) {
+      console.warn('LocalStorage work orders save warning', e);
+    }
+  };
+
   const refreshWarehouseData = async (overrideUser?: WarehouseUser | null) => {
     if (!isOnline) return;
     try {
@@ -720,6 +792,9 @@ export default function WmsDashboard() {
       if (remote.systemRules) setSystemRules(remote.systemRules);
       if (remote.operationRequests !== null) {
         persistOperationRequests(remote.operationRequests);
+      }
+      if (remote.workOrders !== null) {
+        persistWorkOrders(remote.workOrders);
       }
       if (selectedProduct) {
         const updatedSel = remote.products.find((p) => p.id === selectedProduct.id) || null;
@@ -739,6 +814,7 @@ export default function WmsDashboard() {
       localStorage.removeItem('careup_shelves_v4');
       localStorage.removeItem('careup_users_v4');
       localStorage.removeItem('careup_operation_requests_v4');
+      localStorage.removeItem('careup_work_orders_v4');
       const remote = await fetchAllWarehouseData('Admin', currentUser?.id);
       setUsers(remote.users);
       setShelves(remote.shelves);
@@ -750,6 +826,11 @@ export default function WmsDashboard() {
         persistOperationRequests(remote.operationRequests);
       } else {
         setOperationRequests([]);
+      }
+      if (remote.workOrders !== null) {
+        persistWorkOrders(remote.workOrders);
+      } else {
+        setWorkOrders([]);
       }
       setNetworkNotice('Tüm veriler Supabase veritabanından başarıyla yenilendi.');
       setTimeout(() => setNetworkNotice(null), 4000);
@@ -805,7 +886,7 @@ export default function WmsDashboard() {
       code: string;
       role: UserRole;
     }
-  ): { success: boolean; error?: string } => {
+  ): { success: boolean; error?: string; transactionId?: string } => {
     if (!isOnline) {
       setOfflineQueue((prev) => [...prev, params]);
     }
@@ -1147,7 +1228,7 @@ export default function WmsDashboard() {
       }
     }
 
-    return { success: true };
+    return { success: true, transactionId: createdTransactions[0]?.id };
   };
 
   const handleExecuteTransaction = (params: {
@@ -1634,6 +1715,383 @@ export default function WmsDashboard() {
       );
 
       insertTransactionToSupabase(rejectionLog, currentRole, currentUser?.id);
+    }
+
+    return { success: true };
+  };
+
+  // =========================================================================
+  // İŞ EMİRLERİ (WORK ORDERS) ATAMA VE SAHA YÜRÜTME İŞLEYİCİLERİ
+  // =========================================================================
+
+  const handleCreateWorkOrder = (input: {
+    type: WorkOrderType;
+    priority: WorkOrderPriority;
+    product: Product;
+    lotNumber: string;
+    amount: number;
+    sourceShelf: string;
+    targetShelf: string;
+    expiryDate?: string;
+    allocations?: Array<{
+      lotNumber: string;
+      amount: number;
+      sourceShelf: string;
+      targetShelf?: string;
+      expiryDate?: string;
+    }>;
+    assignedWorker: WarehouseUser;
+    instructionNote: string;
+    dueAt?: string;
+  }): { success: boolean; error?: string; workOrderId?: string } => {
+    if (currentRole !== 'Depo Sorumlusu' && currentRole !== 'Admin') {
+      return {
+        success: false,
+        error: 'Yetkisiz İşlem: Yalnızca Depo Sorumlusu veya Admin çalışanlara iş emri atayabilir.',
+      };
+    }
+
+    if (input.assignedWorker.role !== 'Depo Çalışanı') {
+      return {
+        success: false,
+        error: 'İş emri yalnızca aktif Depo Çalışanı rolündeki personele atanabilir.',
+      };
+    }
+
+    const createdAt = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    const newWorkOrder: WorkOrder = {
+      id: `WO-${Math.floor(10000 + Math.random() * 90000)}`,
+      type: input.type,
+      priority: input.priority,
+      status: 'ATANDI',
+      productId: input.product.id,
+      productSku: input.product.sku,
+      productName: input.product.name,
+      productUnit: input.product.unit,
+      lotNumber: input.lotNumber,
+      amount: input.amount,
+      sourceShelf: input.sourceShelf,
+      targetShelf: input.targetShelf,
+      expiryDate: input.expiryDate,
+      allocations: input.allocations,
+      assignedToId: input.assignedWorker.id,
+      assignedToName: input.assignedWorker.name,
+      assignedToCode: input.assignedWorker.employeeCode,
+      assignedToZone: input.assignedWorker.assignedZone || 'Tüm Ambarlar',
+      assignedById: currentUser?.id || 'supervisor',
+      assignedByName: currentUser?.name || currentRole,
+      assignedByCode: currentUser?.employeeCode || '-',
+      assignedByRole: currentRole,
+      instructionNote: input.instructionNote,
+      dueAt: input.dueAt,
+      createdAt,
+    };
+
+    const nextOrders = [newWorkOrder, ...workOrders];
+    persistWorkOrders(nextOrders);
+
+    if (isOnline) {
+      insertWorkOrder(newWorkOrder).then((res) => {
+        if (!res.success && res.error) {
+          setNetworkNotice(
+            `İş emri veritabanına kaydedilirken uyarı: ${res.error} (supabase_work_orders_migration.sql betiğinin çalıştırıldığından emin olun)`
+          );
+        }
+      });
+    }
+
+    return { success: true, workOrderId: newWorkOrder.id };
+  };
+
+  const handleStartWorkOrder = (
+    workOrderId: string
+  ): { success: boolean; error?: string } => {
+    const targetOrder = workOrders.find((wo) => wo.id === workOrderId);
+    if (!targetOrder) {
+      return { success: false, error: 'İş emri bulunamadı.' };
+    }
+    if (targetOrder.assignedToId !== currentUser?.id) {
+      return {
+        success: false,
+        error: 'Yetkisiz İşlem: Yalnızca iş emrinin atandığı Depo Çalışanı görevi başlatabilir.',
+      };
+    }
+    if (targetOrder.status !== 'ATANDI') {
+      return { success: false, error: 'Bu iş emri zaten başlatılmış veya sonuçlandırılmış.' };
+    }
+
+    const startedAt = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    const nextOrders = workOrders.map((wo) =>
+      wo.id === workOrderId
+        ? {
+            ...wo,
+            status: 'İŞLEMDE' as const,
+            startedAt,
+          }
+        : wo
+    );
+    persistWorkOrders(nextOrders);
+
+    if (isOnline) {
+      updateWorkOrderStatus(workOrderId, { status: 'İŞLEMDE' });
+    }
+
+    return { success: true };
+  };
+
+  const handleCompleteWorkOrder = (
+    workOrderId: string,
+    params: { workerNote?: string; countedQuantity?: number }
+  ): { success: boolean; error?: string } => {
+    const wo = workOrders.find((item) => item.id === workOrderId);
+    if (!wo) return { success: false, error: 'İş emri bulunamadı.' };
+
+    if (wo.assignedToId !== currentUser?.id) {
+      return {
+        success: false,
+        error: 'Yetkisiz İşlem: Yalnızca kendisine atanan Depo Çalışanı bu iş emrini tamamlayabilir.',
+      };
+    }
+
+    if (wo.status !== 'ATANDI' && wo.status !== 'İŞLEMDE') {
+      return { success: false, error: 'Bu iş emri zaten sonuçlandırılmış.' };
+    }
+
+    const completedAt = new Date().toISOString().replace('T', ' ').substring(0, 16);
+
+    // Fiziksel Sayım Kontrolü: Stok doğrudan değiştirilmez; sayım sonucu Depo Sorumlusuna raporlanır.
+    if (wo.type === 'SAYIM_KONTROLÜ') {
+      const nextOrders = workOrders.map((item) =>
+        item.id === workOrderId
+          ? {
+              ...item,
+              status: 'TAMAMLANDI' as const,
+              workerNote: params.workerNote,
+              countedQuantity: params.countedQuantity,
+              startedAt: item.startedAt || completedAt,
+              completedAt,
+            }
+          : item
+      );
+      persistWorkOrders(nextOrders);
+
+      if (isOnline) {
+        updateWorkOrderStatus(workOrderId, {
+          status: 'TAMAMLANDI',
+          workerNote: params.workerNote,
+          countedQuantity: params.countedQuantity,
+        });
+      }
+
+      return { success: true };
+    }
+
+    // TRANSFER, STOK_ÇIKIŞI ve STOK_GİRİŞİ iş emirlerinde tamamlama anında canlı stok ve kapasite doğrulaması yapılır
+    const targetProduct = products.find((p) => p.id === wo.productId);
+    if (!targetProduct) {
+      return { success: false, error: 'İlgili ürün katalogda bulunamadı.' };
+    }
+
+    let resolvedAllocations = wo.allocations;
+
+    if (wo.type === 'STOK_ÇIKIŞI') {
+      if (resolvedAllocations && resolvedAllocations.length > 0) {
+        const hasEnough = resolvedAllocations.every((alloc) => {
+          const b = targetProduct.batches.find((x) => x.lotNumber === alloc.lotNumber);
+          return b && b.quantity >= alloc.amount;
+        });
+
+        if (!hasEnough) {
+          const today = new Date('2026-11-22');
+          const disposalThreshold = getProductDisposalDays(
+            targetProduct,
+            systemRules.minExpiryDaysForExit
+          );
+          const eligible = [...targetProduct.batches]
+            .filter((b) => {
+              const days = Math.ceil(
+                (new Date(b.expiryDate).getTime() - today.getTime()) / (1000 * 60 * 60 * 24)
+              );
+              return (
+                b.quantity > 0 &&
+                !b.isQuarantine &&
+                !isQuarantineShelf(b.shelfLocation) &&
+                days > disposalThreshold
+              );
+            })
+            .sort((a, b) => new Date(a.expiryDate).getTime() - new Date(b.expiryDate).getTime());
+
+          const totalAvail = eligible.reduce((s, b) => s + b.quantity, 0);
+          if (totalAvail < wo.amount) {
+            return {
+              success: false,
+              error: `Yetersiz Güncel Stok: İş emrindeki ${wo.amount} Koli çıkış için yalnızca ${totalAvail} Koli uygun stok kaldı.`,
+            };
+          }
+
+          let rem = wo.amount;
+          const recalc: Array<{
+            lotNumber: string;
+            amount: number;
+            sourceShelf: string;
+            targetShelf?: string;
+            expiryDate?: string;
+          }> = [];
+          for (const b of eligible) {
+            if (rem <= 0) break;
+            const take = Math.min(b.quantity, rem);
+            if (take > 0) {
+              recalc.push({
+                lotNumber: b.lotNumber,
+                amount: take,
+                sourceShelf: b.shelfLocation,
+                targetShelf: wo.targetShelf,
+                expiryDate: b.expiryDate,
+              });
+              rem -= take;
+            }
+          }
+          resolvedAllocations = recalc;
+        }
+      } else {
+        const b = targetProduct.batches.find((x) => x.lotNumber === wo.lotNumber);
+        if (!b || b.quantity < wo.amount) {
+          return {
+            success: false,
+            error: `Yetersiz Güncel Stok: ${wo.lotNumber} partisinde ${wo.amount} Koli stok bulunmuyor.`,
+          };
+        }
+      }
+    } else if (wo.type === 'TRANSFER' || wo.type === 'STOK_GİRİŞİ') {
+      if (wo.type === 'TRANSFER') {
+        const srcBatch = targetProduct.batches.find((x) => x.lotNumber === wo.lotNumber);
+        if (!srcBatch || srcBatch.quantity < wo.amount) {
+          return {
+            success: false,
+            error: `Yetersiz Parti Stoğu: ${wo.lotNumber} partisinde transfer edilecek ${wo.amount} Koli kalmadı.`,
+          };
+        }
+      }
+
+      const placements =
+        Array.isArray(resolvedAllocations) && resolvedAllocations.length > 0
+          ? resolvedAllocations.map((a) => ({
+              shelf: a.targetShelf || wo.targetShelf,
+              amount: a.amount,
+            }))
+          : [{ shelf: wo.targetShelf, amount: wo.amount }];
+
+      const perShelf = new Map<string, number>();
+      for (const pl of placements) {
+        perShelf.set(pl.shelf, (perShelf.get(pl.shelf) || 0) + pl.amount);
+      }
+      for (const [shelfCode, addedQty] of Array.from(perShelf.entries())) {
+        const freeCap = getShelfRemainingCapacity(shelfCode, products, SHELF_CAPACITY_CARTONS);
+        if (addedQty > freeCap) {
+          return {
+            success: false,
+            error: `Güncel Raf Kapasitesi Aşıldı: ${shelfCode} rafında yalnızca ${freeCap} Koli boşluk kaldı.`,
+          };
+        }
+      }
+    }
+
+    const workerLabel = `${currentUser?.name || 'Depo Çalışanı'} (${
+      currentUser?.employeeCode || '-'
+    })`;
+    const auditNote = `[İş Emri #${wo.id} • Atayan: ${wo.assignedByName} (${wo.assignedByCode}) • Uygulayan: ${workerLabel}] ${
+      wo.instructionNote
+    }${params.workerNote ? ` • Saha Notu: ${params.workerNote}` : ''}`;
+
+    const execRes = applyTransactionToStock(
+      targetProduct,
+      {
+        type: wo.type,
+        lotNumber:
+          wo.type === 'STOK_ÇIKIŞI' && resolvedAllocations && resolvedAllocations.length > 0
+            ? resolvedAllocations.map((a) => a.lotNumber).join(', ')
+            : wo.lotNumber,
+        amount: wo.amount,
+        sourceShelf: wo.sourceShelf,
+        targetShelf: wo.targetShelf,
+        note: auditNote,
+        expiryDate: wo.expiryDate,
+        allocations: resolvedAllocations,
+      },
+      currentRole,
+      {
+        id: wo.assignedById,
+        name: wo.assignedByName,
+        code: wo.assignedByCode,
+        role: wo.assignedByRole,
+      }
+    );
+
+    if (!execRes.success) return execRes;
+
+    const nextOrders = workOrders.map((item) =>
+      item.id === workOrderId
+        ? {
+            ...item,
+            status: 'TAMAMLANDI' as const,
+            workerNote: params.workerNote,
+            linkedTransactionId: execRes.transactionId,
+            startedAt: item.startedAt || completedAt,
+            completedAt,
+          }
+        : item
+    );
+    persistWorkOrders(nextOrders);
+
+    if (isOnline) {
+      updateWorkOrderStatus(workOrderId, {
+        status: 'TAMAMLANDI',
+        workerNote: params.workerNote,
+        linkedTransactionId: execRes.transactionId,
+      });
+    }
+
+    return { success: true };
+  };
+
+  const handleCancelWorkOrder = (
+    workOrderId: string,
+    cancelReason?: string
+  ): { success: boolean; error?: string } => {
+    if (currentRole !== 'Depo Sorumlusu' && currentRole !== 'Admin') {
+      return {
+        success: false,
+        error: 'Yetkisiz İşlem: İş emirlerini yalnızca Depo Sorumlusu veya Admin iptal edebilir.',
+      };
+    }
+
+    const wo = workOrders.find((item) => item.id === workOrderId);
+    if (!wo) return { success: false, error: 'İş emri bulunamadı.' };
+    if (wo.status !== 'ATANDI' && wo.status !== 'İŞLEMDE') {
+      return { success: false, error: 'Tamamlanmış veya iptal edilmiş iş emri iptal edilemez.' };
+    }
+
+    const cancelledAt = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    const reasonText =
+      cancelReason || `${currentUser?.name || currentRole} tarafından iptal edildi.`;
+
+    const nextOrders = workOrders.map((item) =>
+      item.id === workOrderId
+        ? {
+            ...item,
+            status: 'İPTAL_EDİLDİ' as const,
+            workerNote: reasonText,
+            cancelledAt,
+          }
+        : item
+    );
+    persistWorkOrders(nextOrders);
+
+    if (isOnline) {
+      updateWorkOrderStatus(workOrderId, {
+        status: 'İPTAL_EDİLDİ',
+        workerNote: reasonText,
+      });
     }
 
     return { success: true };
@@ -2245,6 +2703,19 @@ export default function WmsDashboard() {
   const myRequests = operationRequests.filter((r) => r.requestedById === currentUser?.id);
   const myPendingRequestsCount = myRequests.filter((r) => r.status === 'BEKLEMEDE').length;
 
+  const activeWorkOrders = workOrders.filter(
+    (wo) => wo.status === 'ATANDI' || wo.status === 'İŞLEMDE'
+  );
+  const activeWorkOrdersCount = activeWorkOrders.length;
+  const myWorkOrders = workOrders.filter((wo) => wo.assignedToId === currentUser?.id);
+  const myActiveWorkOrders = myWorkOrders.filter(
+    (wo) => wo.status === 'ATANDI' || wo.status === 'İŞLEMDE'
+  );
+  const myActiveWorkOrdersCount = myActiveWorkOrders.length;
+  const myUrgentWorkOrdersCount = myActiveWorkOrders.filter(
+    (wo) => wo.priority === 'ACİL'
+  ).length;
+
   const expiringBatches: {
     product: Product;
     lotNumber: string;
@@ -2344,6 +2815,29 @@ export default function WmsDashboard() {
 
     if (currentRole === 'Depo Çalışanı') {
       return [
+        {
+          id: 'WORK_ORDERS' as ScreenState,
+          title: 'Bana Atanan İş Emirleri',
+          description:
+            'Depo Sorumlusunun size atadığı ürün transferi, FEFO sevkiyat çıkışı, mal kabul ve raf sayım görevlerini görüntüleyin ve tamamlayın.',
+          icon: ClipboardList,
+          badge:
+            myActiveWorkOrdersCount > 0
+              ? `${myActiveWorkOrdersCount} Aktif İş Emri`
+              : `${myWorkOrders.length} Görev Kaydı`,
+          iconTheme:
+            myUrgentWorkOrdersCount > 0
+              ? 'text-rose-700 bg-rose-50 border-rose-300'
+              : 'text-teal-700 bg-teal-50 border-teal-300',
+          hoverBorder:
+            myUrgentWorkOrdersCount > 0 ? 'hover:border-rose-500' : 'hover:border-teal-600',
+          stat:
+            myUrgentWorkOrdersCount > 0
+              ? `${myUrgentWorkOrdersCount} Acil • ${myActiveWorkOrdersCount} Aktif`
+              : `${myActiveWorkOrdersCount} Aktif Görev`,
+          actionLabel: 'İş Emirlerimi Aç',
+          onClick: () => navigateToScreen('WORK_ORDERS'),
+        },
         ...baseCards,
         {
           id: 'APPROVALS' as ScreenState,
@@ -2392,6 +2886,27 @@ export default function WmsDashboard() {
 
     if (currentRole === 'Depo Sorumlusu') {
       return [
+        {
+          id: 'WORK_ORDERS' as ScreenState,
+          title: 'İş Emri Atama & Saha Görev Takibi',
+          description:
+            'Depo çalışanlarına ürün transferi, stok çıkışı, mal kabul veya sayım kontrolü iş emri atayın ve sahadaki uygulama durumunu izleyin.',
+          icon: UserCheck,
+          badge:
+            activeWorkOrdersCount > 0
+              ? `${activeWorkOrdersCount} Aktif İş Emri`
+              : `${workOrders.length} İş Emri`,
+          iconTheme: 'text-teal-800 bg-teal-50 border-teal-300',
+          hoverBorder: 'hover:border-teal-600',
+          stat: `${activeWorkOrdersCount} Sahada Aktif • ${workOrders.length} Toplam`,
+          actionLabel: 'İş Emri Ata / İzle',
+          onClick: () => {
+            setSelectedProduct(null);
+            setPreselectedLot(null);
+            setPreselectedWorkOrderType(null);
+            navigateToScreen('WORK_ORDERS');
+          },
+        },
         {
           id: 'APPROVALS' as ScreenState,
           title: 'Onay Talepleri',
@@ -2513,6 +3028,27 @@ export default function WmsDashboard() {
         onClick: () => navigateToScreen('APPROVALS'),
       },
       {
+        id: 'WORK_ORDERS' as ScreenState,
+        title: 'Saha İş Emirleri İzleme & Görevlendirme',
+        description:
+          'Depo sorumlularının çalışanlara atadığı tüm transfer, sevkiyat ve sayım iş emirlerini izleyin veya yeni görev atayın.',
+        icon: ClipboardList,
+        badge:
+          activeWorkOrdersCount > 0
+            ? `${activeWorkOrdersCount} Aktif İş Emri`
+            : `${workOrders.length} İş Emri`,
+        iconTheme: 'text-teal-800 bg-teal-50 border-teal-200',
+        hoverBorder: 'hover:border-teal-600',
+        stat: `${workOrders.length} Toplam İş Emri`,
+        actionLabel: 'İş Emirlerini Gör',
+        onClick: () => {
+          setSelectedProduct(null);
+          setPreselectedLot(null);
+          setPreselectedWorkOrderType(null);
+          navigateToScreen('WORK_ORDERS');
+        },
+      },
+      {
         id: 'AUDIT_LOG' as ScreenState,
         title: 'Hareket Geçmişi & Denetim İzi',
         description:
@@ -2567,6 +3103,8 @@ export default function WmsDashboard() {
         onGoHome={handleGoHome}
         pendingRequests={pendingRequests}
         onNotificationClick={handleNotificationClick}
+        assignedWorkOrders={myActiveWorkOrders}
+        onWorkOrderNotificationClick={handleWorkOrderNotificationClick}
         onRefreshNotifications={handleRefreshNotifications}
       />
 
@@ -2587,6 +3125,46 @@ export default function WmsDashboard() {
 
         {activeScreen === 'HOME' ? (
           <>
+            {/* Assigned Active Work Orders Alert Banner for Depo Çalışanı */}
+            {currentRole === 'Depo Çalışanı' && myActiveWorkOrdersCount > 0 && (
+              <section
+                aria-label="Atanmış Aktif İş Emirleri"
+                className="bg-white border-2 border-teal-500 rounded-2xl p-4 sm:p-5 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+              >
+                <div className="flex items-start sm:items-center gap-3">
+                  <div className="p-2.5 rounded-xl bg-teal-50 text-teal-800 border border-teal-300 shrink-0">
+                    <ClipboardList className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                        Depo Sorumlusu Tarafından Size Atanmış İş Emirleri Var
+                      </h2>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-900 bg-teal-100 px-2.5 py-0.5 rounded-full border border-teal-300 tabular-nums">
+                        {myActiveWorkOrdersCount} Aktif Görev
+                      </span>
+                      {myUrgentWorkOrdersCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-800 bg-rose-100 px-2.5 py-0.5 rounded-full border border-rose-200 tabular-nums">
+                          {myUrgentWorkOrdersCount} Acil
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Raf transferi, sevkiyat çıkışı veya sayım kontrolü görevlerinizi sırasıyla başlatıp tamamlayabilirsiniz.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateToScreen('WORK_ORDERS')}
+                  className="w-full sm:w-auto min-h-11 px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold transition-all cursor-pointer shrink-0 flex items-center justify-center gap-2"
+                >
+                  <span>İş Emirlerimi Görüntüle</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </section>
+            )}
+
             {/* Pending Approval Requests Alert Banner for Depo Sorumlusu & Admin */}
             {(currentRole === 'Depo Sorumlusu' || currentRole === 'Admin') &&
               pendingRequestsCount > 0 && (
@@ -2753,17 +3331,33 @@ export default function WmsDashboard() {
                                 SKT: {item.expiryDate} ({item.days} gün kaldı • {item.product.servingsPerUnit} {getServingLabel(item.product.form)} → {item.disposalThresholdDays} gün imha eşiği)
                               </span>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedProduct(item.product);
-                                setPreselectedLot(item.lotNumber);
-                                navigateToScreen('TRANSFER');
-                              }}
-                              className="w-full sm:w-auto px-3 py-2 sm:py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold shrink-0 cursor-pointer text-center transition-colors"
-                            >
-                              İmha / Karantinaya Ayır
-                            </button>
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 shrink-0">
+                              {currentRole === 'Depo Sorumlusu' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedProduct(item.product);
+                                    setPreselectedLot(item.lotNumber);
+                                    setPreselectedWorkOrderType('TRANSFER');
+                                    navigateToScreen('WORK_ORDERS');
+                                  }}
+                                  className="w-full sm:w-auto px-3 py-2 sm:py-1.5 rounded-lg bg-white hover:bg-teal-50 text-teal-800 border border-teal-300 text-xs font-bold shrink-0 cursor-pointer text-center transition-colors"
+                                >
+                                  Çalışana İş Emri Ata
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedProduct(item.product);
+                                  setPreselectedLot(item.lotNumber);
+                                  navigateToScreen('TRANSFER');
+                                }}
+                                className="w-full sm:w-auto px-3 py-2 sm:py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold shrink-0 cursor-pointer text-center transition-colors"
+                              >
+                                İmha / Karantinaya Ayır
+                              </button>
+                            </div>
                           </div>
                         ))
                       )}
@@ -2964,6 +3558,37 @@ export default function WmsDashboard() {
               })}
             </div>
           </>
+        ) : activeScreen === 'WORK_ORDERS' ? (
+          <WorkOrdersPanel
+            workOrders={workOrders}
+            products={products}
+            shelves={shelves}
+            users={users}
+            systemRules={systemRules}
+            currentUser={currentUser}
+            currentRole={currentRole}
+            initialProduct={selectedProduct}
+            initialLot={preselectedLot}
+            initialType={preselectedWorkOrderType}
+            focusedWorkOrderId={focusedWorkOrderId}
+            onClearFocusedWorkOrder={() => setFocusedWorkOrderId(null)}
+            onCreateWorkOrder={handleCreateWorkOrder}
+            onStartWorkOrder={handleStartWorkOrder}
+            onCompleteWorkOrder={handleCompleteWorkOrder}
+            onCancelWorkOrder={handleCancelWorkOrder}
+            onOpenCountAdjustment={(prod, lotNum) => {
+              setSelectedProduct(prod);
+              setPreselectedLot(lotNum);
+              navigateToScreen('SAYIM_DÜZELTME');
+            }}
+            onRefresh={refreshWarehouseData}
+            onBackHome={() => {
+              setSelectedProduct(null);
+              setPreselectedLot(null);
+              setPreselectedWorkOrderType(null);
+              handleGoHome();
+            }}
+          />
         ) : activeScreen === 'APPROVALS' ? (
           <ApprovalRequestsPanel
             requests={operationRequests}
@@ -3051,8 +3676,12 @@ export default function WmsDashboard() {
             }}
             currentRole={currentRole}
             currentUser={currentUser}
+            users={users}
+            workOrders={workOrders}
             operationRequests={operationRequests}
             onOpenApprovals={() => navigateToScreen('APPROVALS')}
+            onOpenWorkOrders={() => navigateToScreen('WORK_ORDERS')}
+            onAssignWorkOrder={handleCreateWorkOrder}
             isOnline={isOnline}
             onBackHome={() => {
               setPreselectedLot(null);
@@ -3214,6 +3843,28 @@ export default function WmsDashboard() {
             >
               <History className="w-4 h-4" />
               <span className="text-[10px]">Geçmiş</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedProduct(null);
+                setPreselectedLot(null);
+                setPreselectedWorkOrderType(null);
+                navigateToScreen('WORK_ORDERS');
+              }}
+              className={`relative flex flex-col items-center justify-center gap-0.5 py-1 px-2 rounded-xl transition-all min-w-[56px] ${
+                activeScreen === 'WORK_ORDERS'
+                  ? 'text-teal-800 font-bold bg-teal-50'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ClipboardList className="w-4 h-4" />
+              <span className="text-[10px]">
+                {currentRole === 'Depo Sorumlusu'
+                  ? `İş Emri${activeWorkOrdersCount > 0 ? ` (${activeWorkOrdersCount})` : ''}`
+                  : `Emirler${myActiveWorkOrdersCount > 0 ? ` (${myActiveWorkOrdersCount})` : ''}`}
+              </span>
             </button>
 
             {currentRole === 'Depo Sorumlusu' ? (
