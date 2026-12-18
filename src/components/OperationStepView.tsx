@@ -40,6 +40,7 @@ import {
   isProductCriticalStock,
   getTotalStockInCartons,
   getProductDisposalDays,
+  getWarehouseReferenceDate,
   getServingLabel,
   WAREHOUSE_ZONES,
   WAREHOUSE_ZONE_LABELS,
@@ -258,7 +259,7 @@ export const OperationStepView: React.FC<OperationStepViewProps> = ({
 
   const meta = MODE_META[mode];
 
-  const today = new Date('2026-11-22');
+  const today = new Date(getWarehouseReferenceDate());
   const getDaysUntilExpiry = (expiryDate: string) =>
     Math.ceil((new Date(expiryDate).getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 

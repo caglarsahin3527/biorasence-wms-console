@@ -15,7 +15,7 @@ import {
   Shield,
   CornerDownRight,
 } from 'lucide-react';
-import { Product, Batch } from '../data/mockData';
+import { Product, Batch, getWarehouseReferenceDate } from '../data/mockData';
 
 interface OperationsConsoleProps {
   product: Product | null;
@@ -82,7 +82,7 @@ export const OperationsConsole: React.FC<OperationsConsoleProps> = ({
   const activeBatch = product.batches.find((b) => b.lotNumber === selectedLot) || product.batches[0];
 
   // Days left for active batch
-  const today = new Date('2026-11-22');
+  const today = new Date(getWarehouseReferenceDate());
 
   // FEFO eligible batches
   const eligibleExitBatches = product.batches.filter((b) => {

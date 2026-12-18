@@ -59,6 +59,7 @@ import {
   isProductCriticalStock,
   getTotalStockInCartons,
   getProductDisposalDays,
+  getWarehouseReferenceDate,
   getServingLabel,
   buildQuarantineList,
   canUserViewTransaction,
@@ -1978,7 +1979,7 @@ export default function WmsDashboard() {
 
         if (!hasEnoughInAllocs) {
           // Canlı FEFO stokundan yeniden hesapla
-          const today = new Date('2026-11-22');
+          const today = new Date(getWarehouseReferenceDate());
           const disposalThreshold = getProductDisposalDays(
             targetProduct,
             systemRules.minExpiryDaysForExit
@@ -2442,7 +2443,7 @@ export default function WmsDashboard() {
         });
 
         if (!hasEnough) {
-          const today = new Date('2026-11-22');
+          const today = new Date(getWarehouseReferenceDate());
           const disposalThreshold = getProductDisposalDays(
             targetProduct,
             systemRules.minExpiryDaysForExit
@@ -3281,7 +3282,7 @@ export default function WmsDashboard() {
       if (b.quantity <= 0) return;
       if (b.isQuarantine || b.shelfLocation.toUpperCase().includes('KARANTINA')) return;
       const diff = Math.ceil(
-        (new Date(b.expiryDate).getTime() - new Date('2026-11-22').getTime()) /
+        (new Date(b.expiryDate).getTime() - new Date(getWarehouseReferenceDate()).getTime()) /
           (1000 * 60 * 60 * 24)
       );
       if (diff <= disposalThresholdDays) {
