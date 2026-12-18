@@ -699,7 +699,7 @@ export async function updateOperationRequestStatus(
   try {
     const sb = getSupabaseClient();
     const isReopening = updates.status === 'BEKLEMEDE';
-    const { error } = await sb
+    const { data, error } = await sb
       .from('operation_requests')
       .update({
         status: updates.status,
@@ -709,9 +709,17 @@ export async function updateOperationRequestStatus(
         reviewed_at: isReopening ? null : new Date().toISOString(),
         review_note: updates.reviewNote || null,
       })
-      .eq('id', reqId);
+      .eq('id', reqId)
+      .select('id');
     if (error) {
       return { success: false, error: error.message };
+    }
+    if (!data || data.length === 0) {
+      return {
+        success: false,
+        error:
+          'Talep durumu veritabanında güncellenemedi (aktif oturum yetkisi doğrulanamadı). Lütfen Depo Sorumlusu veya Admin hesabınızla şifreli giriş yapıp tekrar deneyin.',
+      };
     }
     return { success: true };
   } catch (err: any) {

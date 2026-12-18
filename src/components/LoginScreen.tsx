@@ -62,15 +62,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
     setSelectedQuickUserId(u.id);
     setIdentifier(u.email || u.employeeCode);
-    setPassword('••••••••••••');
+    setPassword('');
     setErrorMessage(null);
-    setIsLoading(true);
-    setSuccessMessage(`Hızlı giriş yapılıyor: ${u.name} (${u.role})...`);
-
+    setSuccessMessage(
+      `${u.name} (${u.role}) seçildi. Güvenli oturum için şifrenizi girip Giriş Yap butonuna basın.`
+    );
     window.setTimeout(() => {
-      setIsLoading(false);
-      onLoginSuccess(u);
-    }, 300);
+      passwordInputRef.current?.focus();
+    }, 50);
   };
 
   useEffect(() => {

@@ -627,19 +627,7 @@ export default function WmsDashboard() {
         const { user: verifiedUser } = await getAuthenticatedWarehouseUser();
         if (!isMounted) return;
 
-        let activeSessionUser = verifiedUser;
-
-        if (!activeSessionUser) {
-          try {
-            const rawQuick = sessionStorage.getItem('careup_quick_session');
-            if (rawQuick) {
-              const parsedQuick: WarehouseUser = JSON.parse(rawQuick);
-              if (parsedQuick?.id && parsedQuick?.role && parsedQuick?.isActive !== false) {
-                activeSessionUser = parsedQuick;
-              }
-            }
-          } catch {}
-        }
+        const activeSessionUser = verifiedUser;
 
         if (!activeSessionUser) {
           clearLocalWarehouseCache();
@@ -704,14 +692,23 @@ export default function WmsDashboard() {
     let isCancelled = false;
 
     const syncRequests = async () => {
+      const hasPendingRequestWrites = outboxItemsRef.current.some(
+        (x) =>
+          x.type === 'OPERATION_REQUEST_CREATE' ||
+          x.type === 'OPERATION_REQUEST_UPDATE'
+      );
+      const hasPendingWorkOrderWrites = outboxItemsRef.current.some(
+        (x) => x.type === 'WORK_ORDER_CREATE' || x.type === 'WORK_ORDER_UPDATE'
+      );
+
       const [latestReqs, latestOrders] = await Promise.all([
         fetchOperationRequests(currentRole),
         fetchWorkOrders(),
       ]);
-      if (!isCancelled && latestReqs !== null) {
+      if (!isCancelled && latestReqs !== null && !hasPendingRequestWrites) {
         persistOperationRequests(latestReqs);
       }
-      if (!isCancelled && latestOrders !== null) {
+      if (!isCancelled && latestOrders !== null && !hasPendingWorkOrderWrites) {
         persistWorkOrders(latestOrders);
       }
     };
@@ -3647,9 +3644,6 @@ export default function WmsDashboard() {
     return (
       <LoginScreen
         onLoginSuccess={(user) => {
-          try {
-            sessionStorage.setItem('careup_quick_session', JSON.stringify(user));
-          } catch {}
           setCurrentUser(user);
           navigateToScreen('HOME', true);
           refreshWarehouseData(user);
@@ -3679,7 +3673,7 @@ export default function WmsDashboard() {
         outboxItems={outboxItems}
         isSyncingOutbox={isSyncingOutbox}
         isSlowNetwork={isSlowNetwork}
-        onSyncNow={() => void flushOutbox({ manual: true })}
+        onSyncNow={() => void flushOutbox({ manual: true, includeConflicts: true })}
         onRetryOutboxItem={handleRetryConflictItem}
         onDiscardOutboxItem={handleDiscardOutboxItem}
       />
@@ -3702,7 +3696,7 @@ export default function WmsDashboard() {
                 <button
                   type="button"
                   disabled={isSyncingOutbox}
-                  onClick={() => void flushOutbox({ manual: true })}
+                  onClick={() => void flushOutbox({ manual: true, includeConflicts: true })}
                   className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                 >
                   {isSyncingOutbox ? 'Senkronize Ediliyor...' : 'Şimdi Senkronize Et'}
@@ -4602,7 +4596,7 @@ export default function WmsDashboard() {
                     disabled={isSyncingOutbox}
                     onClick={() => {
                       setNetworkPopup(null);
-                      void flushOutbox({ manual: true });
+                      void flushOutbox({ manual: true, includeConflicts: true });
                     }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
                   >
