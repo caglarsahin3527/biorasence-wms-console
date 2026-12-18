@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Scan,
   ArrowDownLeft,
@@ -22,6 +22,9 @@ import {
   PackagePlus,
   BellRing,
   ShieldAlert,
+  WifiOff,
+  RefreshCw,
+  X,
 } from 'lucide-react';
 import { Header } from '@/components/Header';
 import { LoginScreen } from '@/components/LoginScreen';
@@ -74,7 +77,21 @@ import {
   insertWorkOrder,
   updateWorkOrderStatus,
   insertTransactionToSupabase,
+  syncStockOperationAtomic,
+  pingSupabaseHealth,
 } from '@/lib/supabase';
+import {
+  NetworkSimulationMode,
+  OutboxItem,
+  DurableOperationPayload,
+  BatchSyncPayload,
+  generateClientRequestId,
+  loadOutboxFromStorage,
+  saveOutboxForUser,
+  withNetworkTimeout,
+  classifySyncError,
+  computeNextRetryTimestamp,
+} from '@/lib/networkSync';
 
 type ScreenState =
   | 'HOME'
@@ -186,9 +203,55 @@ export default function WmsDashboard() {
     useState<WorkOrderType | null>(null);
   const currentRole: UserRole = currentUser?.role || 'Depo Çalışanı';
   const [isOnline, setIsOnline] = useState<boolean>(true);
-  const [offlineQueue, setOfflineQueue] = useState<any[]>([]);
+  const [simulationMode, setSimulationMode] = useState<NetworkSimulationMode>('NORMAL');
+  const [outboxItems, setOutboxItems] = useState<OutboxItem[]>([]);
+  const [isSyncingOutbox, setIsSyncingOutbox] = useState<boolean>(false);
+  const [isSlowNetwork, setIsSlowNetwork] = useState<boolean>(false);
   const [networkNotice, setNetworkNotice] = useState<string | null>(null);
+  const [networkNoticeTone, setNetworkNoticeTone] = useState<
+    'info' | 'warning' | 'success' | 'error'
+  >('warning');
+  const [networkPopup, setNetworkPopup] = useState<{
+    kind: 'OFFLINE_QUEUED' | 'DROP_OR_TIMEOUT' | 'SLOW_SERVER' | 'CONFLICT';
+    title: string;
+    message: string;
+    operationLabel?: string;
+    detail?: string;
+  } | null>(null);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+
+  const outboxSyncLockRef = useRef<boolean>(false);
+  const outboxItemsRef = useRef<OutboxItem[]>([]);
+  const isOnlineRef = useRef<boolean>(true);
+  const simulationModeRef = useRef<NetworkSimulationMode>('NORMAL');
+  const currentUserRef = useRef<WarehouseUser | null>(null);
+
+  useEffect(() => {
+    outboxItemsRef.current = outboxItems;
+  }, [outboxItems]);
+
+  useEffect(() => {
+    isOnlineRef.current = isOnline;
+  }, [isOnline]);
+
+  useEffect(() => {
+    simulationModeRef.current = simulationMode;
+  }, [simulationMode]);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (!networkPopup) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNetworkPopup(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [networkPopup]);
 
   const [activeScreen, setActiveScreen] = useState<ScreenState>('HOME');
   const [isInventoryModalOpen, setIsInventoryModalOpen] = useState<boolean>(false);
@@ -727,6 +790,8 @@ export default function WmsDashboard() {
     setShelves([]);
     setUsers([]);
     setOperationRequests([]);
+    setOutboxItems([]);
+    setNetworkPopup(null);
     setSelectedProduct(null);
     clearLocalWarehouseCache();
     navigateToScreen('HOME', true);
@@ -841,23 +906,497 @@ export default function WmsDashboard() {
     }
   };
 
-  const handleToggleNetwork = () => {
-    if (isOnline) {
+  const updateOutboxState = useCallback(
+    (updater: (prev: OutboxItem[]) => OutboxItem[]) => {
+      setOutboxItems((prev) => {
+        const next = updater(prev);
+        outboxItemsRef.current = next;
+        const ownerId = currentUserRef.current?.id;
+        if (ownerId) {
+          saveOutboxForUser(ownerId, next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const executeOutboxItem = useCallback(
+    async (
+      item: OutboxItem,
+      modeOverride?: NetworkSimulationMode
+    ): Promise<{ ok: boolean; kind?: 'TRANSIENT' | 'CONFLICT'; error?: string }> => {
+      const effectiveMode = modeOverride ?? simulationModeRef.current;
+      if (!isOnlineRef.current || effectiveMode === 'OFFLINE') {
+        return {
+          ok: false,
+          kind: 'TRANSIENT',
+          error: 'Cihaz çevrimdışı modda. İşlem kuyrukta bekliyor.',
+        };
+      }
+
+      try {
+        const result = await withNetworkTimeout(
+          async () => {
+            const p = item.payload;
+            if (p.kind === 'STOCK_OPERATION') {
+              const res = await syncStockOperationAtomic({
+                clientRequestId: item.id,
+                batches: p.batches,
+                transactions: p.transactions,
+                reverseTransactionId: p.reverseTransactionId,
+              });
+              if (!res.success) return res;
+              if (p.reopenRequest) {
+                const reopenRes = await updateOperationRequestStatus(
+                  p.reopenRequest.requestId,
+                  {
+                    status: 'BEKLEMEDE',
+                    reviewNote: p.reopenRequest.reviewNote,
+                  },
+                  p.reopenRequest.role
+                );
+                if (!reopenRes.success) return reopenRes;
+              }
+              return res;
+            }
+
+            if (p.kind === 'OPERATION_REQUEST_CREATE') {
+              return await insertOperationRequest(p.request, p.role, item.id);
+            }
+
+            if (p.kind === 'OPERATION_REQUEST_UPDATE') {
+              const updRes = await updateOperationRequestStatus(
+                p.requestId,
+                p.updates,
+                p.role
+              );
+              if (!updRes.success) return updRes;
+              if (p.rejectionLog) {
+                return await insertTransactionToSupabase(
+                  p.rejectionLog,
+                  p.role,
+                  p.rejectionLog.performedById,
+                  item.id
+                );
+              }
+              return updRes;
+            }
+
+            if (p.kind === 'WORK_ORDER_CREATE') {
+              return await insertWorkOrder(p.workOrder, item.id);
+            }
+
+            if (p.kind === 'WORK_ORDER_UPDATE') {
+              return await updateWorkOrderStatus(p.workOrderId, p.updates);
+            }
+
+            return { success: true };
+          },
+          {
+            slowThresholdMs: 2000,
+            timeoutMs: 8500,
+            simulationMode: effectiveMode,
+            onSlow: () => {
+              setIsSlowNetwork(true);
+              setNetworkNoticeTone('warning');
+              setNetworkNotice(
+                'Sunucu yanıtı gecikiyor... İşlem güvenle yerel kuyrukta korunuyor, lütfen bekleyin.'
+              );
+              setNetworkPopup({
+                kind: 'SLOW_SERVER',
+                title: 'Sunucu Yanıtı Gecikiyor',
+                operationLabel: item.label,
+                message:
+                  'Sunucudan yanıt bekleniyor. İşleminiz yerel bellekte güvenle korunuyor; bağlantı kesilse bile kaybolmayacaktır.',
+              });
+            },
+          }
+        );
+
+        setIsSlowNetwork(false);
+
+        if (result.success) {
+          return { ok: true };
+        }
+
+        const kind = classifySyncError(result.error);
+        return {
+          ok: false,
+          kind,
+          error: result.error || 'Sunucu senkronizasyon hatası.',
+        };
+      } catch (err: any) {
+        setIsSlowNetwork(false);
+        const msg = err?.message || String(err);
+        const kind =
+          err?.name === 'NetworkTransientError'
+            ? 'TRANSIENT'
+            : classifySyncError(msg);
+        return { ok: false, kind, error: msg };
+      }
+    },
+    []
+  );
+
+  const isOfflineState = useCallback(
+    () => !isOnlineRef.current || simulationModeRef.current === 'OFFLINE',
+    []
+  );
+
+  const flushOutbox = useCallback(
+    async (options?: { manual?: boolean; includeConflicts?: boolean }) => {
+      if (outboxSyncLockRef.current) return;
+      if (!currentUserRef.current) return;
+      if (isOfflineState()) return;
+
+      const snapshot = outboxItemsRef.current;
+      const now = Date.now();
+      const candidates = snapshot.filter((item) => {
+        if (item.status === 'FAILED_CONFLICT') {
+          return Boolean(options?.includeConflicts);
+        }
+        if (options?.manual) return true;
+        return !item.nextRetryAt || item.nextRetryAt <= now;
+      });
+
+      if (candidates.length === 0) return;
+
+      outboxSyncLockRef.current = true;
+      setIsSyncingOutbox(true);
+      let syncedCount = 0;
+      let conflictCount = 0;
+      let transientErrorMsg: string | null = null;
+
+      try {
+        for (const item of candidates) {
+          if (isOfflineState()) break;
+
+          updateOutboxState((prev) =>
+            prev.map((x) =>
+              x.id === item.id ? { ...x, status: 'SYNCING' as const } : x
+            )
+          );
+
+          const res = await executeOutboxItem(item);
+          if (res.ok) {
+            syncedCount += 1;
+            updateOutboxState((prev) => prev.filter((x) => x.id !== item.id));
+          } else if (res.kind === 'CONFLICT') {
+            conflictCount += 1;
+            updateOutboxState((prev) =>
+              prev.map((x) =>
+                x.id === item.id
+                  ? {
+                      ...x,
+                      status: 'FAILED_CONFLICT' as const,
+                      attempts: x.attempts + 1,
+                      lastAttemptAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+                      lastError: res.error,
+                    }
+                  : x
+              )
+            );
+          } else {
+            transientErrorMsg = res.error || 'Ağ kesintisi devam ediyor.';
+            updateOutboxState((prev) =>
+              prev.map((x) => {
+                if (x.id !== item.id) return x;
+                const nextAttempts = x.attempts + 1;
+                return {
+                  ...x,
+                  status: 'PENDING' as const,
+                  attempts: nextAttempts,
+                  lastAttemptAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+                  nextRetryAt: computeNextRetryTimestamp(nextAttempts),
+                  lastError: res.error,
+                };
+              })
+            );
+            // FIFO sırasını korumak için geçici ağ hatasında sonraki öğeleri bekle
+            break;
+          }
+        }
+
+        if (syncedCount > 0 && conflictCount === 0 && !transientErrorMsg) {
+          setNetworkPopup((cur) => (cur?.kind === 'SLOW_SERVER' ? null : cur));
+          setNetworkNoticeTone('success');
+          setNetworkNotice(
+            `Bağlantı senkronize: Kuyrukta bekleyen ${syncedCount} adet kayıt başarıyla veritabanına işlendi.`
+          );
+          window.setTimeout(() => {
+            setNetworkNotice((cur) =>
+              cur && cur.startsWith('Bağlantı senkronize:') ? null : cur
+            );
+          }, 5000);
+        } else if (conflictCount > 0) {
+          setNetworkNoticeTone('error');
+          setNetworkNotice(
+            `${conflictCount} adet işlem sunucu doğrulamasından geçemedi (stok/yetki çakışması). Bağlantı merkezinden inceleyebilirsiniz.`
+          );
+        } else if (transientErrorMsg && options?.manual) {
+          setNetworkNoticeTone('warning');
+          setNetworkNotice(transientErrorMsg);
+        }
+      } finally {
+        outboxSyncLockRef.current = false;
+        setIsSyncingOutbox(false);
+      }
+    },
+    [executeOutboxItem, isOfflineState, updateOutboxState]
+  );
+
+  const dispatchDurableWrite = useCallback(
+    (params: {
+      label: string;
+      payload: DurableOperationPayload;
+      relatedTransactionIds?: string[];
+      clientRequestId?: string;
+    }) => {
+      const ownerId = currentUserRef.current?.id;
+      if (!ownerId) return;
+
+      const reqId = params.clientRequestId || generateClientRequestId();
+      const newItem: OutboxItem = {
+        id: reqId,
+        ownerUserId: ownerId,
+        type: params.payload.kind,
+        label: params.label,
+        payload: params.payload,
+        relatedTransactionIds: params.relatedTransactionIds,
+        status: 'PENDING',
+        attempts: 0,
+        createdAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      };
+
+      // İşlem daha sunucuya gönderilmeden önce kalıcı yerel Outbox'a yazılır (sıfır veri kaybı)
+      updateOutboxState((prev) => [...prev, newItem]);
+
+      if (!isOnlineRef.current || simulationModeRef.current === 'OFFLINE') {
+        setNetworkNoticeTone('warning');
+        setNetworkNotice(
+          `Çevrimdışı mod: "${params.label}" yerel kuyruğa alındı. Bağlantı geldiğinde otomatik gönderilecek.`
+        );
+        setNetworkPopup({
+          kind: 'OFFLINE_QUEUED',
+          title: 'Çevrimdışı Mod — Kayıt Yerel Kuyruğa Alındı',
+          operationLabel: params.label,
+          message:
+            'İnternet bağlantısı olmadığı için işleminiz doğrudan veritabanına iletilemedi. Veri kaybı olmaması için cihaza güvenle kaydedildi; bağlantı geldiğinde otomatik olarak aktarılacaktır.',
+        });
+        return;
+      }
+
+      // Zaman aşımı & kopma korumalı anlık gönderim
+      void (async () => {
+        updateOutboxState((prev) =>
+          prev.map((x) =>
+            x.id === reqId ? { ...x, status: 'SYNCING' as const } : x
+          )
+        );
+        const res = await executeOutboxItem(newItem);
+        if (res.ok) {
+          updateOutboxState((prev) => prev.filter((x) => x.id !== reqId));
+          setNetworkNotice((cur) =>
+            cur && cur.includes('Sunucu yanıtı gecikiyor') ? null : cur
+          );
+          setNetworkPopup((cur) => (cur?.kind === 'SLOW_SERVER' ? null : cur));
+          return;
+        }
+
+        if (res.kind === 'CONFLICT') {
+          updateOutboxState((prev) =>
+            prev.map((x) =>
+              x.id === reqId
+                ? {
+                    ...x,
+                    status: 'FAILED_CONFLICT' as const,
+                    attempts: x.attempts + 1,
+                    lastAttemptAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+                    lastError: res.error,
+                  }
+                : x
+            )
+          );
+          setNetworkNoticeTone('error');
+          setNetworkNotice(
+            `Sunucu doğrulama hatası (${params.label}): ${res.error || 'Çakışma tespit edildi.'}`
+          );
+          setNetworkPopup({
+            kind: 'CONFLICT',
+            title: 'Senkronizasyon Çakışması',
+            operationLabel: params.label,
+            message:
+              'İşlem sunucu doğrulamasından geçemedi. Lütfen Bağlantı & Senkronizasyon merkezinden kontrol edin.',
+            detail: res.error,
+          });
+        } else {
+          updateOutboxState((prev) =>
+            prev.map((x) => {
+              if (x.id !== reqId) return x;
+              const nextAttempts = x.attempts + 1;
+              return {
+                ...x,
+                status: 'PENDING' as const,
+                attempts: nextAttempts,
+                lastAttemptAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+                nextRetryAt: computeNextRetryTimestamp(nextAttempts),
+                lastError: res.error,
+              };
+            })
+          );
+          setNetworkNoticeTone('warning');
+          setNetworkNotice(
+            `Bağlantı kesintisi / gecikme: "${params.label}" yerel kuyruğa alındı ve bağlantı düzelince otomatik aktarılacak.`
+          );
+          setNetworkPopup({
+            kind: 'DROP_OR_TIMEOUT',
+            title: 'Bağlantı Kesildi / Sunucu Yanıt Vermedi',
+            operationLabel: params.label,
+            message:
+              'Kayıt gönderilirken internet bağlantısı kesildi veya sunucu yanıtı zaman aşımına uğradı. İşleminiz yerel kuyruğa güvenle kaydedildi; bağlantı düzeldiğinde otomatik olarak senkronize edilecektir.',
+            detail: res.error,
+          });
+        }
+      })();
+    },
+    [executeOutboxItem, isOfflineState, updateOutboxState]
+  );
+
+  // Gerçek tarayıcı online/offline olayları + kullanıcıya özel kalıcı Outbox yükleme
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    setIsOnline(browserOnline);
+    isOnlineRef.current = browserOnline;
+
+    const handleBrowserOnline = () => {
+      setIsOnline(true);
+      isOnlineRef.current = true;
+      if (simulationModeRef.current !== 'OFFLINE') {
+        void flushOutbox();
+      }
+    };
+
+    const handleBrowserOffline = () => {
       setIsOnline(false);
+      isOnlineRef.current = false;
+      setIsSlowNetwork(false);
+      setNetworkNoticeTone('warning');
       setNetworkNotice(
-        'Çevrimdışı saha modu aktif: Yapacağınız stok hareketleri yerel kuyrukta saklanacak ve bağlantı geldiğinde aktarılacaktır.'
+        'İnternet bağlantısı kesildi: İşlemler yerel kuyrukta güvenle saklanacak ve bağlantı dönünce otomatik gönderilecek.'
+      );
+    };
+
+    window.addEventListener('online', handleBrowserOnline);
+    window.addEventListener('offline', handleBrowserOffline);
+    return () => {
+      window.removeEventListener('online', handleBrowserOnline);
+      window.removeEventListener('offline', handleBrowserOffline);
+    };
+  }, [flushOutbox]);
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setOutboxItems([]);
+      outboxItemsRef.current = [];
+      return;
+    }
+    const persisted = loadOutboxFromStorage(currentUser.id);
+    setOutboxItems(persisted);
+    outboxItemsRef.current = persisted;
+    if (
+      persisted.length > 0 &&
+      isOnlineRef.current &&
+      simulationModeRef.current !== 'OFFLINE'
+    ) {
+      void flushOutbox();
+    }
+  }, [currentUser?.id, flushOutbox]);
+
+  // Bekleyen Outbox öğeleri için otomatik yeniden deneme (Exponential Backoff)
+  useEffect(() => {
+    if (!currentUser?.id || !isOnline || simulationMode === 'OFFLINE') return;
+    if (outboxItems.length === 0) return;
+
+    const retryInterval = window.setInterval(() => {
+      if (
+        (simulationModeRef.current === 'NORMAL' ||
+          simulationModeRef.current === 'SLOW_SERVER') &&
+        isOnlineRef.current
+      ) {
+        void flushOutbox();
+      }
+    }, 4000);
+
+    return () => window.clearInterval(retryInterval);
+  }, [currentUser?.id, isOnline, simulationMode, outboxItems.length, flushOutbox]);
+
+  const handleChangeSimulationMode = (nextMode: NetworkSimulationMode) => {
+    setSimulationMode(nextMode);
+    simulationModeRef.current = nextMode;
+    setIsSlowNetwork(false);
+
+    if (nextMode === 'OFFLINE') {
+      setIsOnline(false);
+      isOnlineRef.current = false;
+      setNetworkNoticeTone('warning');
+      setNetworkNotice(
+        'Çevrimdışı saha modu aktif: Yapacağınız işlemler kalıcı yerel kuyrukta saklanacaktır.'
+      );
+      return;
+    }
+
+    const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    setIsOnline(browserOnline);
+    isOnlineRef.current = browserOnline;
+
+    if (nextMode === 'SLOW_SERVER') {
+      setNetworkNoticeTone('warning');
+      setNetworkNotice(
+        'Test Modu: Yavaş sunucu aktif (3.2 sn gecikme). Kayıt sırasında gecikme uyarısını gözlemleyebilirsiniz.'
+      );
+    } else if (nextMode === 'DROP_ON_SAVE') {
+      setNetworkNoticeTone('warning');
+      setNetworkNotice(
+        'Test Modu: Kayıt sırasında bağlantı kopması aktif. Kayıt yaptığınızda işlem otomatik yerel kuyruğa düşecektir.'
       );
     } else {
-      setIsOnline(true);
-      if (offlineQueue.length > 0) {
-        setNetworkNotice(
-          `Bağlantı yeniden sağlandı: Kuyrukta bekleyen ${offlineQueue.length} adet stok hareketi merkeze senkronize edildi.`
-        );
-        setOfflineQueue([]);
-      } else {
-        setNetworkNotice('Çevrimiçi bağlantı aktif.');
+      if (browserOnline) {
+        if (outboxItemsRef.current.length > 0) {
+          void flushOutbox({ manual: true });
+        } else {
+          setNetworkNoticeTone('success');
+          setNetworkNotice('Normal çevrimiçi bağlantı aktif.');
+          window.setTimeout(() => setNetworkNotice(null), 4000);
+        }
+        void pingSupabaseHealth();
       }
-      setTimeout(() => setNetworkNotice(null), 5000);
+    }
+  };
+
+  const handleRetryConflictItem = (itemId: string) => {
+    const target = outboxItemsRef.current.find((x) => x.id === itemId);
+    if (!target) return;
+    updateOutboxState((prev) =>
+      prev.map((x) =>
+        x.id === itemId
+          ? { ...x, status: 'PENDING' as const, nextRetryAt: 0, lastError: undefined }
+          : x
+      )
+    );
+    void flushOutbox({ manual: true, includeConflicts: true });
+  };
+
+  const handleDiscardOutboxItem = (itemId: string) => {
+    updateOutboxState((prev) => prev.filter((x) => x.id !== itemId));
+  };
+
+  const handleToggleNetwork = () => {
+    if (isOnline && simulationMode !== 'OFFLINE') {
+      handleChangeSimulationMode('OFFLINE');
+    } else {
+      handleChangeSimulationMode('NORMAL');
     }
   };
 
@@ -887,10 +1426,6 @@ export default function WmsDashboard() {
       role: UserRole;
     }
   ): { success: boolean; error?: string; transactionId?: string } => {
-    if (!isOnline) {
-      setOfflineQueue((prev) => [...prev, params]);
-    }
-
     const isMultiBatchExit =
       params.type === 'STOK_ÇIKIŞI' &&
       Array.isArray(params.allocations) &&
@@ -1194,39 +1729,34 @@ export default function WmsDashboard() {
       setSelectedProduct(refreshed);
     }
 
-    // Sync to Supabase in background with active UserRole & UserId headers for RLS
-    if (isOnline) {
-      const sb = getSupabaseClient(executorRole, currentUser?.id);
-      const targetProd = updatedProducts.find((p) => p.id === targetProduct.id);
-
-      const affectedLotNumbers = Array.from(affectedLotsSet);
-
-      for (const lotNum of affectedLotNumbers) {
+    // Kalıcı Outbox üzerinden atomik + idempotent Supabase senkronizasyonu (ağ kesintisi & gecikmeye dayanıklı)
+    const targetProd = updatedProducts.find((p) => p.id === targetProduct.id);
+    const affectedLotNumbers = Array.from(affectedLotsSet);
+    const batchPayloads: BatchSyncPayload[] = affectedLotNumbers
+      .map((lotNum) => {
         const targetBatch = targetProd?.batches.find((b) => b.lotNumber === lotNum);
-        if (targetBatch) {
-          sb.from('batches')
-            .upsert(
-              {
-                batch_id: targetBatch.batchId,
-                product_id: targetProduct.id,
-                lot_number: targetBatch.lotNumber,
-                expiry_date: targetBatch.expiryDate,
-                quantity: targetBatch.quantity,
-                shelf_location: targetBatch.shelfLocation,
-                is_quarantine: targetBatch.isQuarantine,
-              },
-              { onConflict: 'product_id,lot_number' }
-            )
-            .then(({ error }) => {
-              if (error) console.warn('Supabase batch upsert error:', error.message);
-            });
-        }
-      }
+        if (!targetBatch) return null;
+        return {
+          batchId: targetBatch.batchId,
+          productId: targetProduct.id,
+          lotNumber: targetBatch.lotNumber,
+          expiryDate: targetBatch.expiryDate,
+          quantity: targetBatch.quantity,
+          shelfLocation: targetBatch.shelfLocation,
+          isQuarantine: targetBatch.isQuarantine,
+        };
+      })
+      .filter((b): b is BatchSyncPayload => b !== null);
 
-      for (const newTrx of createdTransactions) {
-        insertTransactionToSupabase(newTrx, executorRole, currentUser?.id);
-      }
-    }
+    dispatchDurableWrite({
+      label: `${params.type.replace('_', ' ')}: ${targetProduct.name} (${params.amount} Koli)`,
+      payload: {
+        kind: 'STOCK_OPERATION',
+        batches: batchPayloads,
+        transactions: createdTransactions,
+      },
+      relatedTransactionIds: createdTransactions.map((t) => t.id),
+    });
 
     return { success: true, transactionId: createdTransactions[0]?.id };
   };
@@ -1396,15 +1926,14 @@ export default function WmsDashboard() {
       const nextRequests = [newRequest, ...operationRequests];
       persistOperationRequests(nextRequests);
 
-      if (isOnline) {
-        insertOperationRequest(newRequest, currentRole).then((res) => {
-          if (!res.success && res.error) {
-            setNetworkNotice(
-              `Onay talebi veritabanına yazılırken hata oluştu: ${res.error}`
-            );
-          }
-        });
-      }
+      dispatchDurableWrite({
+        label: `Onay Talebi: ${selectedProduct.name} (${params.amount} Koli)`,
+        payload: {
+          kind: 'OPERATION_REQUEST_CREATE',
+          request: newRequest,
+          role: currentRole,
+        },
+      });
 
       return {
         success: true,
@@ -1623,19 +2152,21 @@ export default function WmsDashboard() {
     );
     persistOperationRequests(nextRequests);
 
-    if (isOnline) {
-      updateOperationRequestStatus(
+    dispatchDurableWrite({
+      label: `Talep Onayı: ${requestId}`,
+      payload: {
+        kind: 'OPERATION_REQUEST_UPDATE',
         requestId,
-        {
+        updates: {
           status: 'ONAYLANDI',
           reviewedById: currentUser?.id || 'supervisor',
           reviewedByName: approverName,
           reviewedByRole: currentRole,
           reviewNote,
         },
-        currentRole
-      );
-    }
+        role: currentRole,
+      },
+    });
 
     return { success: true };
   };
@@ -1701,21 +2232,23 @@ export default function WmsDashboard() {
 
     persistData(products, [rejectionLog, ...transactions]);
 
-    if (isOnline) {
-      updateOperationRequestStatus(
+    dispatchDurableWrite({
+      label: `Talep Reddi: ${requestId}`,
+      payload: {
+        kind: 'OPERATION_REQUEST_UPDATE',
         requestId,
-        {
+        updates: {
           status: 'REDDEDİLDİ',
           reviewedById: currentUser?.id || 'supervisor',
           reviewedByName: approverName,
           reviewedByRole: currentRole,
           reviewNote: resolvedReviewNote,
         },
-        currentRole
-      );
-
-      insertTransactionToSupabase(rejectionLog, currentRole, currentUser?.id);
-    }
+        role: currentRole,
+        rejectionLog,
+      },
+      relatedTransactionIds: [rejectionLog.id],
+    });
 
     return { success: true };
   };
@@ -1790,15 +2323,13 @@ export default function WmsDashboard() {
     const nextOrders = [newWorkOrder, ...workOrders];
     persistWorkOrders(nextOrders);
 
-    if (isOnline) {
-      insertWorkOrder(newWorkOrder).then((res) => {
-        if (!res.success && res.error) {
-          setNetworkNotice(
-            `İş emri veritabanına kaydedilirken uyarı: ${res.error} (supabase_work_orders_migration.sql betiğinin çalıştırıldığından emin olun)`
-          );
-        }
-      });
-    }
+    dispatchDurableWrite({
+      label: `İş Emri Atama: ${input.product.name} (${input.amount} Koli)`,
+      payload: {
+        kind: 'WORK_ORDER_CREATE',
+        workOrder: newWorkOrder,
+      },
+    });
 
     return { success: true, workOrderId: newWorkOrder.id };
   };
@@ -1832,9 +2363,14 @@ export default function WmsDashboard() {
     );
     persistWorkOrders(nextOrders);
 
-    if (isOnline) {
-      updateWorkOrderStatus(workOrderId, { status: 'İŞLEMDE' });
-    }
+    dispatchDurableWrite({
+      label: `İş Emri Başlatma: ${workOrderId}`,
+      payload: {
+        kind: 'WORK_ORDER_UPDATE',
+        workOrderId,
+        updates: { status: 'İŞLEMDE' },
+      },
+    });
 
     return { success: true };
   };
@@ -1875,13 +2411,18 @@ export default function WmsDashboard() {
       );
       persistWorkOrders(nextOrders);
 
-      if (isOnline) {
-        updateWorkOrderStatus(workOrderId, {
-          status: 'TAMAMLANDI',
-          workerNote: params.workerNote,
-          countedQuantity: params.countedQuantity,
-        });
-      }
+      dispatchDurableWrite({
+        label: `Sayım Tamamlama: ${workOrderId}`,
+        payload: {
+          kind: 'WORK_ORDER_UPDATE',
+          workOrderId,
+          updates: {
+            status: 'TAMAMLANDI',
+            workerNote: params.workerNote,
+            countedQuantity: params.countedQuantity,
+          },
+        },
+      });
 
       return { success: true };
     }
@@ -2043,13 +2584,18 @@ export default function WmsDashboard() {
     );
     persistWorkOrders(nextOrders);
 
-    if (isOnline) {
-      updateWorkOrderStatus(workOrderId, {
-        status: 'TAMAMLANDI',
-        workerNote: params.workerNote,
-        linkedTransactionId: execRes.transactionId,
-      });
-    }
+    dispatchDurableWrite({
+      label: `İş Emri Tamamlama: ${workOrderId}`,
+      payload: {
+        kind: 'WORK_ORDER_UPDATE',
+        workOrderId,
+        updates: {
+          status: 'TAMAMLANDI',
+          workerNote: params.workerNote,
+          linkedTransactionId: execRes.transactionId,
+        },
+      },
+    });
 
     return { success: true };
   };
@@ -2087,12 +2633,17 @@ export default function WmsDashboard() {
     );
     persistWorkOrders(nextOrders);
 
-    if (isOnline) {
-      updateWorkOrderStatus(workOrderId, {
-        status: 'İPTAL_EDİLDİ',
-        workerNote: reasonText,
-      });
-    }
+    dispatchDurableWrite({
+      label: `İş Emri İptal: ${workOrderId}`,
+      payload: {
+        kind: 'WORK_ORDER_UPDATE',
+        workOrderId,
+        updates: {
+          status: 'İPTAL_EDİLDİ',
+          workerNote: reasonText,
+        },
+      },
+    });
 
     return { success: true };
   };
@@ -2183,6 +2734,10 @@ export default function WmsDashboard() {
 
     // Eğer geri alınan hareket (onaylanmış işlem veya red kararı) bir personel onay talebinden (REQ-...) kaynaklandıysa,
     // talebi tekrar Depo Sorumlusunun değerlendirebilmesi için BEKLEMEDE durumuna döndür.
+    let reopenRequestPayload:
+      | { requestId: string; reviewNote: string; role: UserRole }
+      | undefined;
+
     const reqMatch = targetTrx.note.match(/\[Talep #(REQ-[A-Z0-9-]+)\b/i);
     if (reqMatch) {
       const linkedReqId = reqMatch[1];
@@ -2213,16 +2768,11 @@ export default function WmsDashboard() {
         );
         persistOperationRequests(nextRequests);
 
-        if (isOnline) {
-          updateOperationRequestStatus(
-            linkedReqId,
-            {
-              status: 'BEKLEMEDE',
-              reviewNote: reopenNote,
-            },
-            currentRole
-          );
-        }
+        reopenRequestPayload = {
+          requestId: linkedReqId,
+          reviewNote: reopenNote,
+          role: currentRole,
+        };
       }
     }
 
@@ -2231,39 +2781,37 @@ export default function WmsDashboard() {
       setSelectedProduct(refreshed);
     }
 
-    // Sync Rollback to Supabase with active UserRole & UserId headers (RLS allows only Depo Sorumlusu & Admin)
-    if (isOnline) {
-      const sb = getSupabaseClient(currentRole, currentUser?.id);
-      if (!isRejectionTrx) {
-        const affectedProduct = updatedProducts.find((p) => p.sku === targetTrx.productSku);
-        const affectedBatch = affectedProduct?.batches.find(
-          (b) => b.lotNumber === targetTrx.lotNumber
-        );
-
-        if (affectedProduct && affectedBatch) {
-          sb.from('batches')
-            .update({
-              quantity: affectedBatch.quantity,
-              shelf_location: affectedBatch.shelfLocation,
-              is_quarantine: affectedBatch.isQuarantine,
-            })
-            .eq('product_id', affectedProduct.id)
-            .eq('lot_number', affectedBatch.lotNumber)
-            .then(({ error }) => {
-              if (error) console.warn('Supabase batch rollback error:', error.message);
-            });
-        }
-      }
-
-      sb.from('transactions')
-        .update({ is_reversed: true })
-        .eq('id', transactionId)
-        .then(({ error }) => {
-          if (error) console.warn('Supabase transaction reversal update error:', error.message);
+    // Kalıcı Outbox üzerinden atomik ters kayıt senkronizasyonu (parti + is_reversed + reversalLog)
+    const rollbackBatches: BatchSyncPayload[] = [];
+    if (!isRejectionTrx) {
+      const affectedProduct = updatedProducts.find((p) => p.sku === targetTrx.productSku);
+      const affectedBatch = affectedProduct?.batches.find(
+        (b) => b.lotNumber === targetTrx.lotNumber
+      );
+      if (affectedProduct && affectedBatch) {
+        rollbackBatches.push({
+          batchId: affectedBatch.batchId,
+          productId: affectedProduct.id,
+          lotNumber: affectedBatch.lotNumber,
+          expiryDate: affectedBatch.expiryDate,
+          quantity: affectedBatch.quantity,
+          shelfLocation: affectedBatch.shelfLocation,
+          isQuarantine: affectedBatch.isQuarantine,
         });
-
-      insertTransactionToSupabase(reversalLog, currentRole, currentUser?.id);
+      }
     }
+
+    dispatchDurableWrite({
+      label: `Ters Kayıt: ${targetTrx.id}`,
+      payload: {
+        kind: 'STOCK_OPERATION',
+        batches: rollbackBatches,
+        transactions: [reversalLog],
+        reverseTransactionId: transactionId,
+        reopenRequest: reopenRequestPayload,
+      },
+      relatedTransactionIds: [reversalLog.id],
+    });
   };
 
   // Admin Handlers (Protected by currentRole === 'Admin')
@@ -3064,6 +3612,26 @@ export default function WmsDashboard() {
     ];
   })();
 
+  const pendingTransactionIds = useMemo(() => {
+    const ids = new Set<string>();
+    outboxItems.forEach((item) => {
+      if (item.status !== 'FAILED_CONFLICT') {
+        item.relatedTransactionIds?.forEach((id) => ids.add(id));
+      }
+    });
+    return ids;
+  }, [outboxItems]);
+
+  const conflictTransactionIds = useMemo(() => {
+    const ids = new Set<string>();
+    outboxItems.forEach((item) => {
+      if (item.status === 'FAILED_CONFLICT') {
+        item.relatedTransactionIds?.forEach((id) => ids.add(id));
+      }
+    });
+    return ids;
+  }, [outboxItems]);
+
   if (isCheckingAuth) {
     return (
       <div className="min-h-screen flex flex-col justify-center items-center bg-[#F3F6F8] p-6 text-slate-600">
@@ -3098,7 +3666,7 @@ export default function WmsDashboard() {
         onLogout={handleLogout}
         isOnline={isOnline}
         onToggleNetwork={handleToggleNetwork}
-        pendingQueueCount={offlineQueue.length}
+        pendingQueueCount={outboxItems.length}
         activeScreen={activeScreen}
         onGoHome={handleGoHome}
         pendingRequests={pendingRequests}
@@ -3106,20 +3674,48 @@ export default function WmsDashboard() {
         assignedWorkOrders={myActiveWorkOrders}
         onWorkOrderNotificationClick={handleWorkOrderNotificationClick}
         onRefreshNotifications={handleRefreshNotifications}
+        simulationMode={simulationMode}
+        onChangeSimulationMode={handleChangeSimulationMode}
+        outboxItems={outboxItems}
+        isSyncingOutbox={isSyncingOutbox}
+        isSlowNetwork={isSlowNetwork}
+        onSyncNow={() => void flushOutbox({ manual: true })}
+        onRetryOutboxItem={handleRetryConflictItem}
+        onDiscardOutboxItem={handleDiscardOutboxItem}
       />
 
       <div className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-8 flex flex-col gap-4 sm:gap-6 pb-24 md:pb-8">
         {/* Network / Sync Banner if triggered */}
-        {networkNotice && (
-          <div className="w-full bg-amber-50 border border-amber-200 rounded-xl p-3 sm:p-3.5 text-xs sm:text-sm text-amber-900 flex items-center justify-between gap-3 shadow-2xs">
-            <span>{networkNotice}</span>
-            <button
-              type="button"
-              onClick={() => setNetworkNotice(null)}
-              className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
-            >
-              Kapat
-            </button>
+        {!networkPopup && networkNotice && (
+          <div
+            className={`w-full border rounded-xl p-3 sm:p-3.5 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 shadow-2xs ${
+              networkNoticeTone === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-900'
+                : networkNoticeTone === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            <span className="flex-1 min-w-[200px]">{networkNotice}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {outboxItems.length > 0 && isOnline && simulationMode !== 'OFFLINE' && (
+                <button
+                  type="button"
+                  disabled={isSyncingOutbox}
+                  onClick={() => void flushOutbox({ manual: true })}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {isSyncingOutbox ? 'Senkronize Ediliyor...' : 'Şimdi Senkronize Et'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setNetworkNotice(null)}
+                className="text-xs font-bold hover:underline cursor-pointer"
+              >
+                Kapat
+              </button>
+            </div>
           </div>
         )}
 
@@ -3608,6 +4204,8 @@ export default function WmsDashboard() {
             currentUser={currentUser}
             onRollbackTransaction={handleRollbackTransaction}
             onBackHome={handleGoHome}
+            pendingTransactionIds={pendingTransactionIds}
+            conflictTransactionIds={conflictTransactionIds}
           />
         ) : activeScreen === 'PRODUCT_ENTRY' ? (
           <ProductEntryPanel
@@ -3914,6 +4512,125 @@ export default function WmsDashboard() {
           }
         }}
       />
+
+      {/* Network Resilience Pop-up Modal (Scroll'dan bağımsız görünür) */}
+      {networkPopup && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={networkPopup.title}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs animate-in fade-in duration-150"
+        >
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`p-2.5 rounded-xl border shrink-0 ${
+                    networkPopup.kind === 'CONFLICT'
+                      ? 'bg-rose-50 text-rose-600 border-rose-200'
+                      : 'bg-amber-50 text-amber-700 border-amber-200'
+                  }`}
+                >
+                  {networkPopup.kind === 'CONFLICT' ? (
+                    <AlertTriangle className="w-5 h-5" />
+                  ) : networkPopup.kind === 'SLOW_SERVER' ? (
+                    <Clock className="w-5 h-5" />
+                  ) : (
+                    <WifiOff className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                      networkPopup.kind === 'CONFLICT'
+                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}
+                  >
+                    {networkPopup.kind === 'SLOW_SERVER'
+                      ? 'Ağ Gecikmesi'
+                      : networkPopup.kind === 'CONFLICT'
+                      ? 'Senkron Hatası'
+                      : 'Yerel Kuyruk Koruması'}
+                  </span>
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 mt-1 leading-snug">
+                    {networkPopup.title}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Uyarıyı Kapat"
+                onClick={() => setNetworkPopup(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {networkPopup.operationLabel && (
+              <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                <span className="text-slate-500">İşlem: </span>
+                <strong className="text-slate-900">{networkPopup.operationLabel}</strong>
+              </div>
+            )}
+
+            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              {networkPopup.message}
+            </p>
+
+            {networkPopup.detail && (
+              <p className="text-[11px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 break-words">
+                {networkPopup.detail}
+              </p>
+            )}
+
+            {outboxItems.length > 0 && (
+              <div className="flex items-center justify-between text-xs px-3 py-2 rounded-xl bg-amber-50/70 border border-amber-200 text-amber-900">
+                <span>Kuyrukta bekleyen toplam kayıt</span>
+                <strong className="font-mono tabular-nums">{outboxItems.length} işlem</strong>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              {networkPopup.kind !== 'SLOW_SERVER' &&
+                outboxItems.length > 0 &&
+                isOnline &&
+                simulationMode !== 'OFFLINE' && (
+                  <button
+                    type="button"
+                    disabled={isSyncingOutbox}
+                    onClick={() => {
+                      setNetworkPopup(null);
+                      void flushOutbox({ manual: true });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingOutbox ? 'animate-spin' : ''}`}
+                    />
+                    <span>Şimdi Senkronize Et</span>
+                  </button>
+                )}
+
+              <button
+                type="button"
+                onClick={() => setNetworkPopup(null)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                {networkPopup.kind === 'SLOW_SERVER' ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Arka Planda Devam Et</span>
+                  </>
+                ) : (
+                  <span>Anladım, Kapat</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

@@ -11,6 +11,7 @@ import {
   WorkOrder,
   WorkOrderStatus,
 } from '@/data/mockData';
+import type { BatchSyncPayload } from '@/lib/networkSync';
 
 /**
  * Ortam değişkenlerinden Supabase yapılandırmasını okur.
@@ -511,12 +512,13 @@ export async function fetchAllWarehouseData(
 
 /**
  * Supabase'e yeni bir stok hareketi kaydeder.
- * Yeni actor/requester sütunları henüz migre edilmemişse geriye dönük uyumlu kayıt dener.
+ * Yeni actor/requester veya client_request_id sütunları henüz migre edilmemişse geriye dönük uyumlu kayıt dener.
  */
 export async function insertTransactionToSupabase(
   trx: Transaction,
   _role?: UserRole,
-  _userId?: string
+  _userId?: string,
+  clientRequestId?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const sb = getSupabaseClient();
@@ -536,7 +538,7 @@ export async function insertTransactionToSupabase(
       is_reversed: Boolean(trx.isReversed),
     };
 
-    const extendedPayload = {
+    const extendedPayload: Record<string, any> = {
       ...basePayload,
       performed_by_id: trx.performedById || null,
       performed_by_name: trx.performedByName || null,
@@ -547,14 +549,24 @@ export async function insertTransactionToSupabase(
       requested_by_role: trx.requestedByRole || null,
     };
 
+    if (clientRequestId) {
+      extendedPayload.client_request_id = clientRequestId;
+    }
+
     const { error } = await sb.from('transactions').insert(extendedPayload);
-    if (!error) {
+    if (!error || error.code === '23505') {
       return { success: true };
     }
 
     if (error.code === 'PGRST204' || error.code === '42703' || /column/i.test(error.message || '')) {
+      const { client_request_id: _omitted, ...withoutClientReq } = extendedPayload;
+      const { error: withoutClientErr } = await sb.from('transactions').insert(withoutClientReq);
+      if (!withoutClientErr || withoutClientErr.code === '23505') {
+        return { success: true };
+      }
+
       const { error: fallbackError } = await sb.from('transactions').insert(basePayload);
-      if (!fallbackError) {
+      if (!fallbackError || fallbackError.code === '23505') {
         return { success: true };
       }
       return { success: false, error: fallbackError.message };
@@ -614,14 +626,16 @@ export async function fetchOperationRequests(_role?: UserRole): Promise<Operatio
 
 /**
  * Supabase'e yeni bir hiyerarşik operasyon onay talebi kaydeder.
+ * clientRequestId desteğiyle mükerrer kaydı önler; sütun henüz migre edilmemişse geriye dönük uyumlu çalışır.
  */
 export async function insertOperationRequest(
   req: OperationRequest,
-  _role?: UserRole
+  _role?: UserRole,
+  clientRequestId?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const sb = getSupabaseClient();
-    const { error } = await sb.from('operation_requests').insert({
+    const basePayload: Record<string, any> = {
       id: req.id,
       type: req.type,
       status: req.status,
@@ -640,11 +654,29 @@ export async function insertOperationRequest(
       requested_by_name: req.requestedByName,
       requested_by_code: req.requestedByCode,
       requested_by_role: req.requestedByRole,
-    });
-    if (error) {
-      return { success: false, error: error.message };
+    };
+
+    const payloadWithKey = clientRequestId
+      ? { ...basePayload, client_request_id: clientRequestId }
+      : basePayload;
+
+    const { error } = await sb.from('operation_requests').insert(payloadWithKey);
+    if (!error || error.code === '23505') {
+      return { success: true };
     }
-    return { success: true };
+
+    if (
+      clientRequestId &&
+      (error.code === 'PGRST204' || error.code === '42703' || /client_request_id/i.test(error.message || ''))
+    ) {
+      const { error: fallbackError } = await sb.from('operation_requests').insert(basePayload);
+      if (!fallbackError || fallbackError.code === '23505') {
+        return { success: true };
+      }
+      return { success: false, error: fallbackError.message };
+    }
+
+    return { success: false, error: error.message };
   } catch (err: any) {
     return { success: false, error: err?.message || String(err) };
   }
@@ -710,13 +742,15 @@ export async function fetchWorkOrders(): Promise<WorkOrder[] | null> {
 
 /**
  * Supabase'e yeni bir depo iş emri (work_orders) kaydeder.
+ * clientRequestId desteğiyle mükerrer kaydı önler; sütun henüz migre edilmemişse geriye dönük uyumlu çalışır.
  */
 export async function insertWorkOrder(
-  wo: WorkOrder
+  wo: WorkOrder,
+  clientRequestId?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const sb = getSupabaseClient();
-    const { error } = await sb.from('work_orders').insert({
+    const basePayload: Record<string, any> = {
       id: wo.id,
       type: wo.type,
       priority: wo.priority,
@@ -741,12 +775,29 @@ export async function insertWorkOrder(
       assigned_by_role: wo.assignedByRole,
       instruction_note: wo.instructionNote,
       due_at: wo.dueAt ? new Date(wo.dueAt.replace(' ', 'T')).toISOString() : null,
-    });
+    };
 
-    if (error) {
-      return { success: false, error: error.message };
+    const payloadWithKey = clientRequestId
+      ? { ...basePayload, client_request_id: clientRequestId }
+      : basePayload;
+
+    const { error } = await sb.from('work_orders').insert(payloadWithKey);
+    if (!error || error.code === '23505') {
+      return { success: true };
     }
-    return { success: true };
+
+    if (
+      clientRequestId &&
+      (error.code === 'PGRST204' || error.code === '42703' || /client_request_id/i.test(error.message || ''))
+    ) {
+      const { error: fallbackError } = await sb.from('work_orders').insert(basePayload);
+      if (!fallbackError || fallbackError.code === '23505') {
+        return { success: true };
+      }
+      return { success: false, error: fallbackError.message };
+    }
+
+    return { success: false, error: error.message };
   } catch (err: any) {
     return { success: false, error: err?.message || String(err) };
   }
@@ -918,4 +969,117 @@ export async function uploadProductImage(
     };
     reader.readAsDataURL(file);
   });
+}
+
+/**
+ * Veritabanı bağlantısının canlı olup olmadığını hafif sağlık kontrolü RPC'si ile test eder.
+ */
+export async function pingSupabaseHealth(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const sb = getSupabaseClient();
+    const { error } = await sb.rpc('ping_warehouse_health');
+    if (!error) {
+      return { ok: true };
+    }
+
+    const isMissingFn =
+      error.code === 'PGRST202' ||
+      error.code === '42883' ||
+      /ping_warehouse_health/i.test(error.message || '');
+
+    if (isMissingFn) {
+      const fallback = await sb.from('system_rules').select('id').limit(1);
+      if (!fallback.error) {
+        return { ok: true };
+      }
+      return { ok: false, error: fallback.error.message };
+    }
+
+    return { ok: false, error: error.message };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Stok partileri + hareket kayıtları (+ varsa ters kayıt işaretlemesi) işlemini tek ACID RPC
+ * içinde idempotent olarak senkronize eder. RPC henüz kurulmamışsa mevcut tablo yazma
+ * yöntemine geri düşer ve hataları sessizce yutmadan üst katmana iletir.
+ */
+export async function syncStockOperationAtomic(params: {
+  clientRequestId: string;
+  batches: BatchSyncPayload[];
+  transactions: Transaction[];
+  reverseTransactionId?: string;
+}): Promise<{ success: boolean; alreadyProcessed?: boolean; error?: string }> {
+  try {
+    const sb = getSupabaseClient();
+    const { data, error } = await sb.rpc('sync_stock_operation_atomic', {
+      p_client_request_id: params.clientRequestId,
+      p_batches: params.batches,
+      p_transactions: params.transactions,
+      p_reverse_transaction_id: params.reverseTransactionId || null,
+    });
+
+    if (!error) {
+      return {
+        success: true,
+        alreadyProcessed: Boolean((data as any)?.already_processed),
+      };
+    }
+
+    const isMissingRpc =
+      error.code === 'PGRST202' ||
+      error.code === '42883' ||
+      /sync_stock_operation_atomic/i.test(error.message || '');
+
+    if (!isMissingRpc) {
+      return { success: false, error: error.message };
+    }
+
+    // Geriye dönük uyumluluk: RPC henüz Supabase'e yüklenmemişse mevcut tablo yazma sırasını uygula
+    for (const batch of params.batches) {
+      const { error: batchErr } = await sb.from('batches').upsert(
+        {
+          batch_id: batch.batchId,
+          product_id: batch.productId,
+          lot_number: batch.lotNumber,
+          expiry_date: batch.expiryDate,
+          quantity: batch.quantity,
+          shelf_location: batch.shelfLocation,
+          is_quarantine: batch.isQuarantine,
+        },
+        { onConflict: 'product_id,lot_number' }
+      );
+      if (batchErr) {
+        return { success: false, error: batchErr.message };
+      }
+    }
+
+    if (params.reverseTransactionId) {
+      const { error: revErr } = await sb
+        .from('transactions')
+        .update({ is_reversed: true })
+        .eq('id', params.reverseTransactionId);
+      if (revErr) {
+        return { success: false, error: revErr.message };
+      }
+    }
+
+    for (const trx of params.transactions) {
+      const trxRes = await insertTransactionToSupabase(
+        trx,
+        trx.userRole,
+        trx.performedById,
+        params.clientRequestId
+      );
+      if (!trxRes.success) {
+        return { success: false, error: trxRes.error || 'Hareket kaydı yazılamadı.' };
+      }
+    }
+
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
 }

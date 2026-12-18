@@ -26,6 +26,8 @@ interface AuditTrailProps {
   currentUser?: WarehouseUser | null;
   onRollbackTransaction: (transactionId: string, customNote?: string) => void;
   onBackHome?: () => void;
+  pendingTransactionIds?: Set<string>;
+  conflictTransactionIds?: Set<string>;
 }
 
 export const AuditTrail: React.FC<AuditTrailProps> = ({
@@ -34,6 +36,8 @@ export const AuditTrail: React.FC<AuditTrailProps> = ({
   currentUser,
   onRollbackTransaction,
   onBackHome,
+  pendingTransactionIds,
+  conflictTransactionIds,
 }) => {
   const scopedTransactions = currentUser
     ? transactions.filter((trx) => canUserViewTransaction(trx, currentUser))
@@ -307,6 +311,15 @@ export const AuditTrail: React.FC<AuditTrailProps> = ({
                           Geri Alındı
                         </span>
                       )}
+                      {conflictTransactionIds?.has(trx.id) ? (
+                        <span className="text-[10px] sm:text-[11px] bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-full font-semibold">
+                          Senkron Hatası
+                        </span>
+                      ) : pendingTransactionIds?.has(trx.id) ? (
+                        <span className="text-[10px] sm:text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-full font-semibold">
+                          Kuyrukta Bekliyor
+                        </span>
+                      ) : null}
                     </div>
 
                     <h4 className="text-sm font-bold text-slate-900 leading-snug">
