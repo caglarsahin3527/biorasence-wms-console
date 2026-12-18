@@ -311,7 +311,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           {quickUsers.length > 0 && (
             <div className="pt-4 border-t border-slate-100 space-y-2.5">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                Sistemde Kayıtlı Personeller (Hızlı Seçim)
+                Sistemde Kayıtlı Personeller (Hızlı Hesap Seçimi • Şifre Zorunlu)
               </span>
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                 {quickUsers.map((u) => {

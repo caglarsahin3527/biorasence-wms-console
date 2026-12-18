@@ -20,6 +20,7 @@ export interface BatchSyncPayload {
   lotNumber: string;
   expiryDate: string;
   quantity: number;
+  expectedQuantity?: number | null;
   shelfLocation: string;
   isQuarantine: boolean;
 }

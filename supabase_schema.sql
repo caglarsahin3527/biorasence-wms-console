@@ -402,8 +402,8 @@ AS $$
     );
 $$;
 
-REVOKE ALL ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) TO authenticated;
 
 -- =============================================================================
 -- 3. ADMİN İÇİN PERSONEL GİRİŞ (LOG-IN) HESABI YÖNETİMİ (SECURITY DEFINER)
@@ -820,9 +820,8 @@ CREATE POLICY "Sorumlu_Ve_Admin_Talep_Onay_Red" ON public.operation_requests
 
 -- 4.6 DEPO İŞ EMİRLERİ (WORK_ORDERS) POLİTİKALARI
 CREATE POLICY "Rol_Bazli_Okuma_WorkOrders" ON public.work_orders
-  FOR SELECT TO anon, authenticated USING (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  FOR SELECT TO authenticated USING (
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
     OR (
       public.get_current_user_role() = 'Depo Çalışanı'
       AND public.get_current_warehouse_user_id() IS NOT NULL
@@ -831,27 +830,19 @@ CREATE POLICY "Rol_Bazli_Okuma_WorkOrders" ON public.work_orders
   );
 
 CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Atama" ON public.work_orders
-  FOR INSERT TO anon, authenticated WITH CHECK (
-    assigned_by_role IN ('Depo Sorumlusu', 'Admin')
+  FOR INSERT TO authenticated WITH CHECK (
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    AND assigned_by_role = public.get_current_user_role()
+    AND assigned_by_id = public.get_current_warehouse_user_id()
     AND public.is_valid_work_order_assignment(assigned_by_id, assigned_to_id)
-    AND (
-      auth.uid() IS NULL
-      OR (
-        public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
-        AND assigned_by_role = public.get_current_user_role()
-        AND assigned_by_id = public.get_current_warehouse_user_id()
-      )
-    )
   );
 
 CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Guncelleme" ON public.work_orders
-  FOR UPDATE TO anon, authenticated USING (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+  FOR UPDATE TO authenticated USING (
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
   )
   WITH CHECK (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
   );
 
 CREATE POLICY "Calisan_Kendi_Is_Emri_Durum_Guncelleme" ON public.work_orders

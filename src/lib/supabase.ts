@@ -1045,22 +1045,47 @@ export async function syncStockOperationAtomic(params: {
       return { success: false, error: error.message };
     }
 
-    // Geriye dönük uyumluluk: RPC henüz Supabase'e yüklenmemişse mevcut tablo yazma sırasını uygula
+    // Geriye dönük uyumluluk: RPC henüz Supabase'e yüklenmemişse iyimser kilitli tablo yazma sırasını uygula
     for (const batch of params.batches) {
-      const { error: batchErr } = await sb.from('batches').upsert(
-        {
-          batch_id: batch.batchId,
-          product_id: batch.productId,
-          lot_number: batch.lotNumber,
-          expiry_date: batch.expiryDate,
-          quantity: batch.quantity,
-          shelf_location: batch.shelfLocation,
-          is_quarantine: batch.isQuarantine,
-        },
-        { onConflict: 'product_id,lot_number' }
-      );
-      if (batchErr) {
-        return { success: false, error: batchErr.message };
+      if (typeof batch.expectedQuantity === 'number') {
+        const { data: updatedRows, error: updErr } = await sb
+          .from('batches')
+          .update({
+            expiry_date: batch.expiryDate,
+            quantity: batch.quantity,
+            shelf_location: batch.shelfLocation,
+            is_quarantine: batch.isQuarantine,
+          })
+          .eq('product_id', batch.productId)
+          .eq('lot_number', batch.lotNumber)
+          .eq('quantity', batch.expectedQuantity)
+          .select('batch_id');
+
+        if (updErr) {
+          return { success: false, error: updErr.message };
+        }
+        if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+          return {
+            success: false,
+            error: `Eşzamanlılık Çakışması (Lost Update): ${batch.lotNumber} partisi başka bir kullanıcı tarafından değiştirilmiş (Beklenen stok: ${batch.expectedQuantity}). Lütfen sayfayı yenileyip tekrar deneyin.`,
+          };
+        }
+      } else {
+        const { error: batchErr } = await sb.from('batches').upsert(
+          {
+            batch_id: batch.batchId,
+            product_id: batch.productId,
+            lot_number: batch.lotNumber,
+            expiry_date: batch.expiryDate,
+            quantity: batch.quantity,
+            shelf_location: batch.shelfLocation,
+            is_quarantine: batch.isQuarantine,
+          },
+          { onConflict: 'product_id,lot_number' }
+        );
+        if (batchErr) {
+          return { success: false, error: batchErr.message };
+        }
       }
     }
 

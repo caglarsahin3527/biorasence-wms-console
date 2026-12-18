@@ -1726,19 +1726,21 @@ export default function WmsDashboard() {
       setSelectedProduct(refreshed);
     }
 
-    // Kalıcı Outbox üzerinden atomik + idempotent Supabase senkronizasyonu (ağ kesintisi & gecikmeye dayanıklı)
+    // Kalıcı Outbox üzerinden atomik + idempotent + iyimser kilitli (Lost Update korumalı) Supabase senkronizasyonu
     const targetProd = updatedProducts.find((p) => p.id === targetProduct.id);
     const affectedLotNumbers = Array.from(affectedLotsSet);
     const batchPayloads: BatchSyncPayload[] = affectedLotNumbers
-      .map((lotNum) => {
+      .map((lotNum): BatchSyncPayload | null => {
         const targetBatch = targetProd?.batches.find((b) => b.lotNumber === lotNum);
         if (!targetBatch) return null;
+        const previousBatch = targetProduct.batches.find((b) => b.lotNumber === lotNum);
         return {
           batchId: targetBatch.batchId,
           productId: targetProduct.id,
           lotNumber: targetBatch.lotNumber,
           expiryDate: targetBatch.expiryDate,
           quantity: targetBatch.quantity,
+          expectedQuantity: previousBatch ? previousBatch.quantity : null,
           shelfLocation: targetBatch.shelfLocation,
           isQuarantine: targetBatch.isQuarantine,
         };
@@ -2785,6 +2787,10 @@ export default function WmsDashboard() {
       const affectedBatch = affectedProduct?.batches.find(
         (b) => b.lotNumber === targetTrx.lotNumber
       );
+      const previousProduct = products.find((p) => p.sku === targetTrx.productSku);
+      const previousBatch = previousProduct?.batches.find(
+        (b) => b.lotNumber === targetTrx.lotNumber
+      );
       if (affectedProduct && affectedBatch) {
         rollbackBatches.push({
           batchId: affectedBatch.batchId,
@@ -2792,6 +2798,7 @@ export default function WmsDashboard() {
           lotNumber: affectedBatch.lotNumber,
           expiryDate: affectedBatch.expiryDate,
           quantity: affectedBatch.quantity,
+          expectedQuantity: previousBatch ? previousBatch.quantity : null,
           shelfLocation: affectedBatch.shelfLocation,
           isQuarantine: affectedBatch.isQuarantine,
         });

@@ -142,10 +142,9 @@ ALTER TABLE public.work_orders ENABLE ROW LEVEL SECURITY;
 -- 3.1 OKUMA (SELECT):
 DROP POLICY IF EXISTS "Rol_Bazli_Okuma_WorkOrders" ON public.work_orders;
 CREATE POLICY "Rol_Bazli_Okuma_WorkOrders" ON public.work_orders
-  FOR SELECT TO anon, authenticated
+  FOR SELECT TO authenticated
   USING (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
     OR (
       public.get_current_user_role() = 'Depo Çalışanı'
       AND public.get_current_warehouse_user_id() IS NOT NULL
@@ -181,37 +180,29 @@ AS $$
     );
 $$;
 
-REVOKE ALL ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_valid_work_order_assignment(TEXT, TEXT) TO authenticated;
 
 -- 3.2 OLUŞTURMA / ATAMA (INSERT):
 DROP POLICY IF EXISTS "Sorumlu_Ve_Admin_Is_Emri_Atama" ON public.work_orders;
 CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Atama" ON public.work_orders
-  FOR INSERT TO anon, authenticated
+  FOR INSERT TO authenticated
   WITH CHECK (
-    assigned_by_role IN ('Depo Sorumlusu', 'Admin')
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    AND assigned_by_role = public.get_current_user_role()
+    AND assigned_by_id = public.get_current_warehouse_user_id()
     AND public.is_valid_work_order_assignment(assigned_by_id, assigned_to_id)
-    AND (
-      auth.uid() IS NULL
-      OR (
-        public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
-        AND assigned_by_role = public.get_current_user_role()
-        AND assigned_by_id = public.get_current_warehouse_user_id()
-      )
-    )
   );
 
--- 3.3 GÜNCELLEME (UPDATE - Sorumlu & Admin + Hızlı Seçim):
+-- 3.3 GÜNCELLEME (UPDATE - Sorumlu & Admin):
 DROP POLICY IF EXISTS "Sorumlu_Ve_Admin_Is_Emri_Guncelleme" ON public.work_orders;
 CREATE POLICY "Sorumlu_Ve_Admin_Is_Emri_Guncelleme" ON public.work_orders
-  FOR UPDATE TO anon, authenticated
+  FOR UPDATE TO authenticated
   USING (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
   )
   WITH CHECK (
-    auth.uid() IS NULL
-    OR public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
+    public.get_current_user_role() IN ('Depo Sorumlusu', 'Admin')
   );
 
 -- 3.4 GÜNCELLEME (UPDATE - Depo Çalışanı JWT Oturumu):
