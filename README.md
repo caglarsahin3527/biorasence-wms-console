@@ -10,7 +10,7 @@ Takviye edici gıda ürünleri depolayan bir dağıtım deposu için geliştiril
 ## 1. Canlı Uygulama Bağlantısı
 
 * **Canlı Sistem (Vercel):** `https://biorasence-console.vercel.app/`
-* **Kaynak Kod Deposu (GitHub):** `https://github.com/caglarsahin3527/careup-wms-console`
+* **Kaynak Kod Deposu (GitHub):** `https://github.com/caglarsahin3527/biorasence-wms-console`
 
 ---
 
@@ -20,9 +20,9 @@ Canlı demo ve değerlendirme için sentetik/test hesapları aşağıdadır *(ge
 
 | Rol | Yetki Özeti | Test E-posta / Sicil Kodu | Şifre |
 | :--- | :--- | :--- | :--- |
-| **Depo Çalışanı** | Barkod/ürün sorgulama, giriş/çıkış/transfer talebi oluşturma (onaya düşer), atanan iş emirlerini yürütme, kendi hareket geçmişini görüntüleme | `[EKİP TARAFINDAN DOLDURULACAK]` | `[ÖĞRETİM ELEMANINA İLETİLECEK]` |
-| **Depo Sorumlusu** | Doğrudan giriş/çıkış/transfer, yeni ürün kartı tanımlama, çalışan taleplerini onaylama/reddetme, iş emri atama/iptal, zorunlu notlu sayım düzeltme, onaylı ters kayıt | `[EKİP TARAFINDAN DOLDURULACAK]` | `[ÖĞRETİM ELEMANINA İLETİLECEK]` |
-| **Admin** | Ürün kataloğu (CRUD), raf/ambar tanımlama, personel/rol/şifre yönetimi, sistem kuralları, onay/red, iş emri atama, Admin Karantina Listesi ve tüm denetim izi | `[EKİP TARAFINDAN DOLDURULACAK]` | `[ÖĞRETİM ELEMANINA İLETİLECEK]` |
+| **Depo Çalışanı** | Barkod/ürün sorgulama, giriş/çıkış/transfer talebi oluşturma (onaya düşer), atanan iş emirlerini yürütme, kendi hareket geçmişini görüntüleme | `eda@gmail.com` / `OP-112` (Edanur Sancak)<br>`caglar@biorasence.com` / `OP-117` (Çağlar Şahin) | `Biorasence2026!` |
+| **Depo Sorumlusu** | Doğrudan giriş/çıkış/transfer, yeni ürün kartı tanımlama, çalışan taleplerini onaylama/reddetme, iş emri atama/iptal, zorunlu notlu sayım düzeltme, onaylı ters kayıt | `emir@gmail.com` / `OP-114` (Emir Demir) | `Biorasence2026!` |
+| **Admin** | Ürün kataloğu (CRUD), raf/ambar tanımlama, personel/rol/şifre yönetimi, sistem kuralları, onay/red, iş emri atama, Admin Karantina Listesi ve tüm denetim izi | `admin@careup.local` / `admin` (Sistem Yöneticisi) | `Biorasence2026!` |
 
 > **Not:** Giriş ekranındaki "Hızlı Seçim" listesi yalnızca e-posta alanını doldurur; tüm roller için şifre doğrulaması zorunludur. Ardışık 5 hatalı denemede 30 saniyelik güvenlik kilidi uygulanır.
 
