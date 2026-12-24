@@ -104,16 +104,18 @@ export const Header: React.FC<HeaderProps> = ({
   const isWorkerRole = currentRole === 'Depo Çalışanı';
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isNetworkMenuOpen, setIsNetworkMenuOpen] = useState(false);
+  const [isUserNameOpen, setIsUserNameOpen] = useState(false);
   const [isRefreshingNotifs, setIsRefreshingNotifs] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement>(null);
   const networkContainerRef = useRef<HTMLDivElement>(null);
+  const roleContainerRef = useRef<HTMLDivElement>(null);
 
   const pendingCount = pendingRequests.length;
   const activeWorkerOrderCount = assignedWorkOrders.length;
   const conflictCount = outboxItems.filter((item) => item.status === 'FAILED_CONFLICT').length;
 
   useEffect(() => {
-    if (!isNotifOpen && !isNetworkMenuOpen) return;
+    if (!isNotifOpen && !isNetworkMenuOpen && !isUserNameOpen) return;
 
     const handleClickOutside = (event: MouseEvent) => {
       if (
@@ -130,12 +132,20 @@ export const Header: React.FC<HeaderProps> = ({
       ) {
         setIsNetworkMenuOpen(false);
       }
+      if (
+        isUserNameOpen &&
+        roleContainerRef.current &&
+        !roleContainerRef.current.contains(event.target as Node)
+      ) {
+        setIsUserNameOpen(false);
+      }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setIsNotifOpen(false);
         setIsNetworkMenuOpen(false);
+        setIsUserNameOpen(false);
       }
     };
 
@@ -145,7 +155,7 @@ export const Header: React.FC<HeaderProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isNotifOpen, isNetworkMenuOpen]);
+  }, [isNotifOpen, isNetworkMenuOpen, isUserNameOpen]);
 
   const handleToggleNotifications = () => {
     const nextOpen = !isNotifOpen;
@@ -196,7 +206,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Right: Navigation, Role Switcher, Network & Catalog */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5">
           {activeScreen !== 'HOME' && (
             <button
               onClick={onGoHome}
@@ -469,38 +479,73 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Active Role & User Name Display */}
-          <div
-            title={
-              currentUser?.name
-                ? `${currentRole} / ${currentUser.name}`
-                : currentRole
-            }
-            className={`flex items-center gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-xl text-xs font-semibold border shadow-2xs min-w-0 max-w-[145px] sm:max-w-none sm:shrink-0 ${
-              currentRole === 'Admin'
-                ? 'bg-slate-900 text-white border-slate-900'
-                : currentRole === 'Depo Sorumlusu'
-                ? 'bg-amber-50 text-amber-800 border-amber-200'
-                : 'bg-teal-50 text-teal-800 border-teal-200'
-            }`}
-          >
-            {currentRole === 'Admin' ? (
-              <Settings className="w-3.5 h-3.5 shrink-0" />
-            ) : currentRole === 'Depo Sorumlusu' ? (
-              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            ) : (
-              <User className="w-3.5 h-3.5 shrink-0" />
-            )}
-            <div className="flex flex-col sm:flex-row sm:items-center sm:gap-1.5 min-w-0 leading-tight sm:leading-normal">
-              <span className="truncate text-[10px] sm:text-xs">{currentRole}</span>
+          <div ref={roleContainerRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (currentUser?.name) {
+                  setIsUserNameOpen((prev) => !prev);
+                }
+              }}
+              aria-expanded={currentUser?.name ? isUserNameOpen : undefined}
+              title={
+                currentUser?.name
+                  ? `${currentRole} / ${currentUser.name}`
+                  : currentRole
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-1.5 rounded-xl text-xs font-semibold border shadow-2xs shrink-0 ${
+                currentUser?.name ? 'cursor-pointer sm:cursor-default' : ''
+              } ${
+                currentRole === 'Admin'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : currentRole === 'Depo Sorumlusu'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-teal-50 text-teal-800 border-teal-200'
+              }`}
+            >
+              {currentRole === 'Admin' ? (
+                <Settings className="w-3.5 h-3.5 shrink-0" />
+              ) : currentRole === 'Depo Sorumlusu' ? (
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <User className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{currentRole}</span>
               {currentUser?.name && (
                 <>
                   <span className="hidden sm:inline opacity-50">/</span>
-                  <span className="truncate text-[10px] sm:text-xs font-medium opacity-90 sm:opacity-100">
+                  <span className="hidden sm:inline font-medium">
                     {currentUser.name}
                   </span>
                 </>
               )}
-            </div>
+            </button>
+
+            {isUserNameOpen && currentUser?.name && (
+              <div className="sm:hidden absolute left-1/2 -translate-x-1/2 top-full z-50 flex flex-col items-center">
+                <span
+                  aria-hidden="true"
+                  className={`w-px h-2.5 ${
+                    currentRole === 'Admin'
+                      ? 'bg-slate-900'
+                      : currentRole === 'Depo Sorumlusu'
+                      ? 'bg-amber-300'
+                      : 'bg-teal-300'
+                  }`}
+                />
+                <div
+                  className={`px-2.5 py-1 rounded-xl text-xs font-medium border shadow-md whitespace-nowrap max-w-[70vw] truncate ${
+                    currentRole === 'Admin'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : currentRole === 'Depo Sorumlusu'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-teal-50 text-teal-800 border-teal-200'
+                  }`}
+                >
+                  {currentUser.name}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Worker Assigned Work Orders Notification Bell (Depo Çalışanı) */}
