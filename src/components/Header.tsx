@@ -196,7 +196,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Right: Navigation, Role Switcher, Network & Catalog */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
           {activeScreen !== 'HOME' && (
             <button
               onClick={onGoHome}
@@ -475,7 +475,7 @@ export const Header: React.FC<HeaderProps> = ({
                 ? `${currentRole} / ${currentUser.name}`
                 : currentRole
             }
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-1.5 rounded-xl text-xs font-semibold border shadow-2xs shrink-0 ${
+            className={`flex items-center gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-xl text-xs font-semibold border shadow-2xs min-w-0 max-w-[145px] sm:max-w-none sm:shrink-0 ${
               currentRole === 'Admin'
                 ? 'bg-slate-900 text-white border-slate-900'
                 : currentRole === 'Depo Sorumlusu'
@@ -490,15 +490,17 @@ export const Header: React.FC<HeaderProps> = ({
             ) : (
               <User className="w-3.5 h-3.5 shrink-0" />
             )}
-            <span>{currentRole}</span>
-            {currentUser?.name && (
-              <>
-                <span className="hidden sm:inline opacity-50">/</span>
-                <span className="hidden sm:inline font-medium">
-                  {currentUser.name}
-                </span>
-              </>
-            )}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:gap-1.5 min-w-0 leading-tight sm:leading-normal">
+              <span className="truncate text-[10px] sm:text-xs">{currentRole}</span>
+              {currentUser?.name && (
+                <>
+                  <span className="hidden sm:inline opacity-50">/</span>
+                  <span className="truncate text-[10px] sm:text-xs font-medium opacity-90 sm:opacity-100">
+                    {currentUser.name}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
           {/* Worker Assigned Work Orders Notification Bell (Depo Çalışanı) */}
