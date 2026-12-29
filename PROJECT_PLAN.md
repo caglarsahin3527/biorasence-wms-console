@@ -30,7 +30,7 @@ Sistemde görev ayrılığı (Segregation of Duties) ilkesi uygulanır: **Admin*
 | **Stok Girişi (Mal Kabul)** | Talep Gönderir *(Sorumlu Onayına Düşer)* | Doğrudan İşler | Girmez |
 | **Stok Çıkışı (Otomatik FEFO Sevkiyat)** | Talep Gönderir *(Ürün Kilitlenir, Onaya Düşer)* | Doğrudan İşler | Girmez |
 | **Ambar İçi / Ambarlar Arası & Karantina Transferi** | Talep Gönderir *(Sorumlu Onayına Düşer)* | Doğrudan İşler | Girmez *(Karantina Listesi'ni yönetir)* |
-| **Onay Talepleri (`operation_requests`) İnceleme** | Kendi Taleplerini İzler | Onaylar / Reddeder | İzler |
+| **Onay Talepleri (`operation_requests`) İnceleme** | Kendi Taleplerini İzler | Onaylar / Reddeder | Onaylar / Reddeder |
 | **İş Emirleri (`work_orders`) Atama & İptal** | Yetkisiz | Atar ve İptal Eder | Atar ve İptal Eder |
 | **Atanan İş Emirlerini Yürütme (`ATANDI → İŞLEMDE → TAMAMLANDI`)** | Yalnızca Kendisine Atananları Yürütür | İzler | İzler |
 | **Yeni Ürün Kartı Tanımlama (`PRODUCT_ENTRY`)** | Yetkisiz *(Engellenir)* | Yetkili *(Oluşturur)* | Katalogdan Yönetir *(CRUD)* |
@@ -51,8 +51,8 @@ Sistemde görev ayrılığı (Segregation of Duties) ilkesi uygulanır: **Admin*
 - [x] **1.4** **18 adet alternatif ve kötü durum senaryosunun (`S-01` – `S-18`)** analiz edilip canlı uygulamada ele alınması.
 
 ### Faz 2: Veri Modeli, Kalıcı Veritabanı ve Güvenlik (Supabase + RLS)
-- [x] **2.1** 8 temel tablodan oluşan ilişkisel veri modelinin kurulması: `system_rules`, `shelf_locations`, `warehouse_users`, `products`, `batches`, `transactions`, `operation_requests`, `work_orders`.
-- [x] **2.2** Veritabanı bütünlüğü kısıtlarının (`quantity >= 0`, `UNIQUE(product_id, lot_number)`, `UNIQUE(sku)`, `UNIQUE(barcode)`, zorunlu raf adresi) tanımlanması.
+- [x] **2.1** 9 temel tablodan oluşan ilişkisel veri modelinin kurulması: `system_rules`, `shelf_locations`, `warehouse_users`, `products`, `batches`, `transactions`, `operation_requests`, `work_orders`, `sync_idempotency_keys`.
+- [x] **2.2** Veritabanı bütünlüğü kısıtlarının (`quantity >= 0`, `UNIQUE(product_id, lot_number)`, `UNIQUE(sku)`, `UNIQUE(barcode)`, zorunlu raf adresi), `FOR UPDATE` + `expectedQuantity` iyimser kilitlemeli atomik senkronizasyon RPC'sinin (`sync_stock_operation_atomic`), `client_request_id` idempotency korumasının ve `enforce_stock_exit_expiry_rule()` `BEFORE INSERT` SKT/karantina trigger'ının tanımlanması.
 - [x] **2.3** Supabase Auth (JWT) tabanlı kimlik doğrulama, `SECURITY DEFINER` RPC'ler (`resolve_login_email`, `admin_create_staff_account`, `admin_reset_staff_password`, `admin_delete_staff`, `set_user_role`, `list_assignable_warehouse_workers`) ve tablo bazlı Row Level Security (RLS) politikalarının uygulanması.
 - [x] **2.4** Ürün görselleri için Supabase Storage (`product-images`) kısıtları (yalnızca JPG/PNG/WEBP, max 5 MB) ve istemci tarafında gizli anahtar (`service_role`) bulunmaması kuralının doğrulanması.
 
@@ -78,7 +78,7 @@ Sistemde görev ayrılığı (Segregation of Duties) ilkesi uygulanır: **Admin*
 | **REQ-01 (Kimlik & RBAC)** | Giriş & Oturum Doğrulama | `warehouse_users` | `LoginScreen.tsx`, `page.tsx` | Tüm Roller *(Kendi Yetkisi)* |
 | **REQ-02 (Ürün & Barkod)** | Ürün Arama, Kamera Okuma, Ürün Kartı Açma | `products`, `batches` | `BarcodeScannerCard.tsx`, `InventoryModal.tsx`, `ProductEntryPanel.tsx` | Çalışan *(Arama)*, Sorumlu *(Arama + Kart Açma)*, Admin *(CRUD)* |
 | **REQ-03 (Mal Kabul & Raf)** | Stok Girişi & 20 Koli Kapasite Dağıtımı | `batches`, `shelf_locations`, `operation_requests` | `OperationStepView.tsx` (`STOK_GİRİŞİ`) | Çalışan *(Talep)*, Sorumlu *(Doğrudan / Onay)* |
-| **REQ-04 (FEFO Çıkış & Kilit)** | Otomatik FEFO Çıkış & Servis+30 SKT Kontrolü | `batches`, `system_rules`, `operation_requests` | `OperationStepView.tsx` (`STOK_ÇIKIŞI`), `ApprovalRequestsPanel.tsx` | Çalışan *(Talep + Kilit)*, Sorumlu *(Doğrudan / Onay)* |
+| **REQ-04 (FEFO Çıkış & Kilit)** | Otomatik FEFO Çıkış, Servis+30 SKT Trigger & Atomik Senkronizasyon | `batches`, `system_rules`, `operation_requests`, `sync_idempotency_keys` | `OperationStepView.tsx` (`STOK_ÇIKIŞI`), `ApprovalRequestsPanel.tsx`, `networkSync.ts` | Çalışan *(Talep + Kilit)*, Sorumlu *(Doğrudan / Onay)*, Admin *(Onay / Red)* |
 | **REQ-05 (Transfer & Karantina)** | Ambar İçi / Ambarlar Arası & Karantina Transferi | `batches`, `shelf_locations`, `operation_requests` | `OperationStepView.tsx` (`TRANSFER`), `QuarantineListPanel.tsx` | Çalışan *(Talep)*, Sorumlu *(Doğrudan / Onay)*, Admin *(Karantina Çıkarma)* |
 | **REQ-06 (İş Emirleri)** | Saha Görev Atama & Takip | `work_orders`, `transactions` | `WorkOrdersPanel.tsx`, `OperationStepView.tsx` | Sorumlu / Admin *(Atama & İptal)*, Çalışan *(Yürütme)* |
 | **REQ-07 (Sayım Mutabakatı)** | Fiziksel Sayım Farkı Eşitleme | `batches`, `transactions`, `system_rules` | `OperationStepView.tsx` (`SAYIM_DÜZELTME`) | Yalnızca Depo Sorumlusu *(Zorunlu Not ile)* |

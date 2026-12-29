@@ -196,7 +196,8 @@ BEGIN
     RAISE EXCEPTION 'Geçersiz rol: %.', p_role;
   END IF;
 
-  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE LOWER(email) = v_email) THEN
+  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE LOWER(email) = v_email)
+     OR EXISTS (SELECT 1 FROM auth.users WHERE LOWER(email) = v_email) THEN
     RAISE EXCEPTION 'Bu e-posta adresi zaten kayıtlı.';
   END IF;
   IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE UPPER(employee_code) = v_code) THEN
@@ -207,6 +208,8 @@ BEGIN
   v_encrypted_pw := crypt(p_password, gen_salt('bf', 10));
   v_custom_id := 'usr-' || substr(md5(v_new_user_id::text), 1, 8);
 
+  -- confirmed_at sütunu Supabase'de GENERATED ALWAYS sütunudur; email_confirmed_at
+  -- doldurulduğunda otomatik hesaplanır, bu yüzden INSERT listesine eklenmez.
   INSERT INTO auth.users (
     id,
     instance_id,
@@ -215,7 +218,10 @@ BEGIN
     email,
     encrypted_password,
     email_confirmed_at,
-    confirmed_at,
+    confirmation_token,
+    recovery_token,
+    email_change_token_new,
+    email_change,
     raw_app_meta_data,
     raw_user_meta_data,
     created_at,
@@ -228,7 +234,10 @@ BEGIN
     v_email,
     v_encrypted_pw,
     NOW(),
-    NOW(),
+    '',
+    '',
+    '',
+    '',
     jsonb_build_object('provider', 'email', 'providers', jsonb_build_array('email')),
     jsonb_build_object('name', BTRIM(p_name), 'employee_code', v_code, 'role', p_role),
     NOW(),
@@ -246,11 +255,16 @@ BEGIN
       created_at,
       updated_at
     ) VALUES (
-      v_new_user_id::text,
+      gen_random_uuid(),
       v_new_user_id,
-      jsonb_build_object('sub', v_new_user_id::text, 'email', v_email),
+      jsonb_build_object(
+        'sub', v_new_user_id::text,
+        'email', v_email,
+        'email_verified', true,
+        'phone_verified', false
+      ),
       'email',
-      v_email,
+      v_new_user_id::text,
       NOW(),
       NOW(),
       NOW()
@@ -265,9 +279,14 @@ BEGIN
       created_at,
       updated_at
     ) VALUES (
-      v_new_user_id::text,
+      gen_random_uuid(),
       v_new_user_id,
-      jsonb_build_object('sub', v_new_user_id::text, 'email', v_email),
+      jsonb_build_object(
+        'sub', v_new_user_id::text,
+        'email', v_email,
+        'email_verified', true,
+        'phone_verified', false
+      ),
       'email',
       NOW(),
       NOW(),

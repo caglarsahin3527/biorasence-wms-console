@@ -430,6 +430,9 @@ DECLARE
   v_new_user_id UUID;
   v_encrypted_pw TEXT;
   v_custom_id TEXT;
+  v_email TEXT;
+  v_code TEXT;
+  v_name TEXT;
 BEGIN
   -- Çağıranın Admin yetkisini kontrol et
   IF auth.uid() IS NULL THEN
@@ -438,6 +441,18 @@ BEGIN
   v_caller_role := public.get_current_user_role();
   IF v_caller_role IS DISTINCT FROM 'Admin' THEN
     RAISE EXCEPTION 'Yetkisiz İşlem: Yalnızca Admin rolü yeni personel giriş hesabı oluşturabilir.';
+  END IF;
+
+  v_email := LOWER(BTRIM(COALESCE(p_email, '')));
+  v_code := UPPER(BTRIM(COALESCE(p_employee_code, '')));
+  v_name := BTRIM(COALESCE(p_name, ''));
+
+  IF v_email = '' OR position('@' IN v_email) = 0 THEN
+    RAISE EXCEPTION 'Geçersiz e-posta adresi.';
+  END IF;
+
+  IF v_name = '' THEN
+    RAISE EXCEPTION 'Personel adı boş olamaz.';
   END IF;
 
   -- Güçlü şifre politikası
@@ -454,11 +469,12 @@ BEGIN
   END IF;
 
   -- E-posta ve Sicil Kodu benzersizlik kontrolü
-  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE email = p_email) THEN
-    RAISE EXCEPTION 'Bu e-posta adresi (%) zaten kayıtlı.', p_email;
+  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE LOWER(email) = v_email)
+     OR EXISTS (SELECT 1 FROM auth.users WHERE LOWER(email) = v_email) THEN
+    RAISE EXCEPTION 'Bu e-posta adresi (%) zaten kayıtlı.', v_email;
   END IF;
-  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE employee_code = p_employee_code) THEN
-    RAISE EXCEPTION 'Bu sicil kodu (%) zaten kullanımda.', p_employee_code;
+  IF EXISTS (SELECT 1 FROM public.warehouse_users WHERE UPPER(employee_code) = v_code) THEN
+    RAISE EXCEPTION 'Bu sicil kodu (%) zaten kullanımda.', v_code;
   END IF;
 
   -- Şifreyi bcrypt ile hash'le ve yeni UUID üret
@@ -467,6 +483,9 @@ BEGIN
   v_custom_id := 'usr-' || substr(md5(v_new_user_id::text), 1, 8);
 
   -- auth.users tablosuna hazır doğrulanmış kullanıcıyı ekle
+  -- Not: confirmed_at sütunu Supabase'de GENERATED ALWAYS sütunudur; email_confirmed_at
+  -- doldurulduğunda otomatik hesaplanır, bu yüzden INSERT listesine eklenmez.
+  -- Token sütunları GoTrue giriş taramasında NULL hatası vermemesi için '' olarak atanır.
   INSERT INTO auth.users (
     id,
     instance_id,
@@ -475,7 +494,10 @@ BEGIN
     email,
     encrypted_password,
     email_confirmed_at,
-    confirmed_at,
+    confirmation_token,
+    recovery_token,
+    email_change_token_new,
+    email_change,
     raw_app_meta_data,
     raw_user_meta_data,
     created_at,
@@ -485,12 +507,15 @@ BEGIN
     '00000000-0000-0000-0000-000000000000',
     'authenticated',
     'authenticated',
-    p_email,
+    v_email,
     v_encrypted_pw,
     NOW(),
-    NOW(),
+    '',
+    '',
+    '',
+    '',
     jsonb_build_object('provider', 'email', 'providers', jsonb_build_array('email')),
-    jsonb_build_object('name', p_name, 'employee_code', p_employee_code, 'role', p_role),
+    jsonb_build_object('name', v_name, 'employee_code', v_code, 'role', p_role),
     NOW(),
     NOW()
   );
@@ -507,11 +532,16 @@ BEGIN
       created_at,
       updated_at
     ) VALUES (
-      v_new_user_id::text,
+      gen_random_uuid(),
       v_new_user_id,
-      jsonb_build_object('sub', v_new_user_id::text, 'email', p_email),
+      jsonb_build_object(
+        'sub', v_new_user_id::text,
+        'email', v_email,
+        'email_verified', true,
+        'phone_verified', false
+      ),
       'email',
-      p_email,
+      v_new_user_id::text,
       NOW(),
       NOW(),
       NOW()
@@ -526,9 +556,14 @@ BEGIN
       created_at,
       updated_at
     ) VALUES (
-      v_new_user_id::text,
+      gen_random_uuid(),
       v_new_user_id,
-      jsonb_build_object('sub', v_new_user_id::text, 'email', p_email),
+      jsonb_build_object(
+        'sub', v_new_user_id::text,
+        'email', v_email,
+        'email_verified', true,
+        'phone_verified', false
+      ),
       'email',
       NOW(),
       NOW(),
@@ -549,11 +584,11 @@ BEGIN
   ) VALUES (
     v_custom_id,
     v_new_user_id,
-    p_name,
-    p_employee_code,
-    p_email,
+    v_name,
+    v_code,
+    v_email,
     p_role,
-    p_assigned_zone,
+    COALESCE(NULLIF(BTRIM(p_assigned_zone), ''), 'Tüm Ambarlar'),
     true
   );
 
@@ -561,10 +596,10 @@ BEGIN
     'success', true,
     'id', v_custom_id,
     'auth_user_id', v_new_user_id,
-    'email', p_email,
+    'email', v_email,
     'role', p_role,
-    'name', p_name,
-    'employee_code', p_employee_code
+    'name', v_name,
+    'employee_code', v_code
   );
 END;
 $$;
