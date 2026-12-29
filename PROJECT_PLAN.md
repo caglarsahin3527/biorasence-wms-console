@@ -6,7 +6,7 @@ Bu belge, **Pamukkale Üniversitesi Endüstri Mühendisliği Bölümü — CENG 
 
 ## 1. Proje Özeti ve Temel İlkeler
 
-* **Proje Adı / Tema:** Biorasence (CareUp) Takviye Edici Gıda Depo ve Stok Takip Sistemi
+* **Proje Adı / Tema:** Biorasence Takviye Edici Gıda Depo ve Stok Takip Sistemi
 * **Teknoloji Yığını:** Next.js (App Router, TypeScript), Tailwind CSS (Mobil Öncelikli Arayüz), Supabase (PostgreSQL, Auth JWT, Row Level Security, Storage), GitHub + Vercel
 * **Öne Çıkan Mühendislik Kriterleri:**
   * Parti (Lot) ve Son Kullanma Tarihi (SKT) bazlı stok takibi
