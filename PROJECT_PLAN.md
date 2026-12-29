@@ -1,4 +1,4 @@
-# Biorasence (CareUp) Mobil Depo ve Stok Takip Sistemi — Proje Yol Haritası ve Güncel Sistem Planı
+# Biorasence Mobil Depo ve Stok Takip Sistemi — Proje Yol Haritası ve Güncel Sistem Planı
 
 Bu belge, **Pamukkale Üniversitesi Endüstri Mühendisliği Bölümü — CENG 409 Sistem Analizi ve Tasarımı** dersi dönem projesi kapsamında; takviye edici gıda ürün portföyüne dayalı mobil depo yönetim sisteminin güncel analiz, tasarım, 3 kademeli rol mimarisi (RBAC), iş kuralları ve uygulama durumunu tanımlar.
 
